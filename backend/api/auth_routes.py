@@ -3,7 +3,8 @@ from fastapi.responses import RedirectResponse
 import os
 from authlib.integrations.starlette_client import OAuth
 from auth import create_jwt_token, get_current_user
-from database import create_user, get_user_by_id
+from database import create_user, get_user_by_id, recompute_user_role
+from api.rate_limit import rate_limit
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -17,40 +18,115 @@ oauth.register(
     client_kwargs={'scope': 'openid email profile'}
 )
 
+VALID_INTENTS = ("patient", "support")
+
+
 @router.get("/google")
-async def google_login(request: Request):
-    """Redirect to Google OAuth."""
+async def google_login(
+    request: Request,
+    intent: str = "patient",
+    _rl: None = Depends(rate_limit(30, 60.0, "oauth_start")),
+):
+    """Redirect to Google OAuth, remembering the chosen login intent."""
+    if intent not in VALID_INTENTS:
+        intent = "patient"
+    request.session["login_intent"] = intent
     backend_url = os.getenv("BACKEND_URL", str(request.base_url).rstrip("/"))
     redirect_uri = f"{backend_url}/auth/google/callback"
     return await oauth.google.authorize_redirect(request, redirect_uri)
 
 @router.get("/google/callback")
-async def google_callback(request: Request):
+async def google_callback(
+    request: Request,
+    _rl: None = Depends(rate_limit(30, 60.0, "oauth_callback")),
+):
     """Handle Google OAuth callback."""
-    token = await oauth.google.authorize_access_token(request)
+    frontend_url = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
+
+    def _error_redirect(message: str):
+        from fastapi.responses import RedirectResponse as _RR
+        return _RR(f"{frontend_url}/login?error={message}", status_code=302)
+
+    try:
+        token = await oauth.google.authorize_access_token(request)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).error("OAuth token exchange failed", exc_info=True)
+        return _error_redirect("oauth_failed")
+
     user_info = token.get('userinfo')
-    
     if not user_info:
-        raise HTTPException(status_code=400, detail="Failed to get user info")
-    
-    # Create or update user in database
-    user = create_user(
-        user_id=user_info['sub'],
-        email=user_info['email'],
-        name=user_info.get('name'),
-        picture_url=user_info.get('picture')
-    )
-    
+        return _error_redirect("no_user_info")
+
+    # Grants are keyed by email; refuse unverified email claims
+    if user_info.get('email_verified') is False:
+        return _error_redirect("email_not_verified")
+
+    sub = user_info.get('sub')
+    email = user_info.get('email')
+    if not sub or not email:
+        return _error_redirect("missing_identity")
+
+    intent = request.session.pop("login_intent", "patient")
+    if intent not in VALID_INTENTS:
+        intent = "patient"
+
+    # Create or update user in database, then sync role with the chosen intent
+    try:
+        user = create_user(
+            user_id=sub,
+            email=email,
+            name=user_info.get('name'),
+            picture_url=user_info.get('picture'),
+            login_intent=intent
+        )
+        recompute_user_role(user['user_id'])
+        user = get_user_by_id(user['user_id'])
+    except Exception:
+        import logging
+        logging.getLogger(__name__).error("User create/refresh failed", exc_info=True)
+        return _error_redirect("db_error")
+
     # Create JWT token
     jwt_token = create_jwt_token(
         user_id=user['user_id'],
         email=user['email'],
         name=user['name']
     )
-    
-    # Redirect to frontend with token
-    frontend_url = os.getenv("FRONTEND_URL", "http://localhost:3000")
-    return RedirectResponse(f"{frontend_url}/login?token={jwt_token}")
+
+    # Redirect to frontend; the JWT rides in an HttpOnly cookie (not in the URL)
+    response = RedirectResponse(f"{frontend_url}/login")
+    response.set_cookie(
+        key="auth_token",
+        value=jwt_token,
+        httponly=True,
+        secure=os.getenv("COOKIE_SECURE", "false").lower() == "true",
+        samesite="lax",
+        max_age=24 * 60 * 60,
+        path="/",
+    )
+    return response
+
+
+@router.post("/logout")
+async def logout():
+    """Clear the auth cookie (idempotent)."""
+    response = {"message": "Logged out"}
+    from fastapi.responses import JSONResponse
+    resp = JSONResponse(response)
+    resp.delete_cookie(key="auth_token", path="/")
+    return resp
+
+@router.post("/ws-ticket")
+async def ws_ticket(
+    request: Request,
+    _rl: None = Depends(rate_limit(30, 60.0, "ws_ticket")),
+    user_id: str = Depends(get_current_user),
+):
+    """Mint a short-lived, single-purpose ticket for WebSocket authentication."""
+    from auth import create_ws_ticket
+    return {"ticket": create_ws_ticket(user_id), "expires_in": 120}
+
 
 @router.get("/me")
 async def get_me(user_id: str = Depends(get_current_user)):
@@ -63,5 +139,7 @@ async def get_me(user_id: str = Depends(get_current_user)):
         "user_id": user["user_id"],
         "email": user["email"],
         "name": user["name"],
-        "picture_url": user["picture_url"]
+        "picture_url": user["picture_url"],
+        "role": user.get("role", "patient"),
+        "intent": user.get("login_intent", "patient")
     }

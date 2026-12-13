@@ -21,6 +21,8 @@ import {
   Avatar,
   Tooltip,
   CircularProgress,
+  Menu,
+  MenuItem,
 } from '@mui/material';
 import MenuIcon from '@mui/icons-material/Menu';
 import AddIcon from '@mui/icons-material/Add';
@@ -30,10 +32,15 @@ import DeleteIcon from '@mui/icons-material/Delete';
 import EditIcon from '@mui/icons-material/Edit';
 import MedicalServicesIcon from '@mui/icons-material/MedicalServices';
 import ChevronLeftIcon from '@mui/icons-material/ChevronLeft';
+import LockIcon from '@mui/icons-material/Lock';
+import ArrowDropDownIcon from '@mui/icons-material/ArrowDropDown';
 
 import SettingsIcon from '@mui/icons-material/Settings';
+import ShareIcon from '@mui/icons-material/Share';
 import { ThemeToggle } from './ThemeToggle';
 import { useAuth } from '../context/AuthContext';
+import { useReadOnly } from '../hooks/useReadOnly';
+import { useCanEdit } from '../hooks/useCanEdit';
 
 interface Session {
   session_id: string;
@@ -50,8 +57,10 @@ interface SidebarProps {
   onRenameSession: (sessionId: string, newTitle: string) => void;
   onNavigateDashboard: () => void;
   onNavigateSettings: () => void;
+  onNavigateSharing: () => void;
   isDashboard: boolean;
   isSettings: boolean;
+  isSharing: boolean;
   open: boolean;
   onToggle: () => void;
 }
@@ -67,8 +76,10 @@ export const Sidebar = ({
   onRenameSession,
   onNavigateDashboard,
   onNavigateSettings,
+  onNavigateSharing,
   isDashboard,
   isSettings,
+  isSharing,
   open,
   onToggle,
 }: SidebarProps) => {
@@ -77,7 +88,14 @@ export const Sidebar = ({
   const [deletingSession, setDeletingSession] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const { user } = useAuth();
+  const [viewingAnchor, setViewingAnchor] = useState<HTMLElement | null>(null);
+  const { user, grants, activePatientId, setActivePatientId, intent } = useAuth();
+  const readOnly = useReadOnly();
+  const canEdit = useCanEdit();
+  // Supporter logins switch between granted patients; patient logins only
+  // ever see their own data, so they get no switcher at all.
+  const showViewing = intent === 'support' && grants.length > 0;
+  const activeGrant = grants.find(g => g.patient_id === activePatientId);
 
   const muiTheme = useTheme();
   const isMobile = useMediaQuery(muiTheme.breakpoints.down('md'));
@@ -94,6 +112,11 @@ export const Sidebar = ({
 
   const handleNavigateSettings = () => {
     onNavigateSettings();
+    if (isMobile) setMobileOpen(false);
+  };
+
+  const handleNavigateSharing = () => {
+    onNavigateSharing();
     if (isMobile) setMobileOpen(false);
   };
 
@@ -243,7 +266,132 @@ export const Sidebar = ({
         >
           Dashboard
         </Button>
+        <Button
+          fullWidth
+          variant={isSharing ? 'contained' : 'outlined'}
+          startIcon={<ShareIcon />}
+          onClick={handleNavigateSharing}
+          sx={{
+            py: 1.25,
+            fontSize: '0.85rem',
+            ...(isSharing
+              ? {
+                  background: (theme) =>
+                    theme.palette.mode === 'dark'
+                      ? 'rgba(232, 87, 58, 0.20)'
+                      : 'rgba(232, 87, 58, 0.12)',
+                  boxShadow: '0 4px 12px rgba(232, 87, 58, 0.20)',
+                  '&:hover': {
+                    background: (theme) =>
+                      theme.palette.mode === 'dark'
+                        ? 'rgba(232, 87, 58, 0.28)'
+                        : 'rgba(232, 87, 58, 0.18)',
+                  },
+                }
+              : {}),
+          }}
+        >
+          Sharing
+        </Button>
       </Box>
+
+      {/* Viewing: whose data is currently open (supporter logins only) */}
+      {showViewing && (
+        <Box sx={{ px: 2, pb: 1.5 }}>
+          <Typography
+            variant="caption"
+            sx={{
+              color: 'text.secondary',
+              fontWeight: 600,
+              textTransform: 'uppercase',
+              letterSpacing: '0.08em',
+              fontSize: '0.6rem',
+              display: 'block',
+              mb: 0.75,
+            }}
+          >
+            Viewing
+          </Typography>
+          <Button
+            fullWidth
+            variant="outlined"
+            onClick={(e) => setViewingAnchor(e.currentTarget)}
+            sx={{
+              justifyContent: 'flex-start',
+              gap: 1,
+              py: 0.75,
+              px: 1,
+              borderRadius: 2,
+              textTransform: 'none',
+              borderColor: 'divider',
+              '&:hover': { borderColor: 'primary.main', bgcolor: 'action.hover' },
+            }}
+          >
+            <Avatar
+              src={activeGrant?.picture_url ?? undefined}
+              alt=""
+              sx={{ width: 24, height: 24 }}
+            >
+              {(activeGrant?.name ?? '?').charAt(0).toUpperCase()}
+            </Avatar>
+            <Box sx={{ flex: 1, minWidth: 0, textAlign: 'left' }}>
+              <Typography
+                variant="body2"
+                noWrap
+                sx={{ fontSize: '0.8rem', fontWeight: 600, lineHeight: 1.2 }}
+              >
+                {activeGrant?.name ?? 'Select a patient'}
+              </Typography>
+              {readOnly && !canEdit && (
+                <Box
+                  sx={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 0.25,
+                    mt: 0.25,
+                    px: 0.5,
+                    py: '1px',
+                    borderRadius: 1,
+                    bgcolor: 'rgba(232, 87, 58, 0.12)',
+                    color: 'primary.main',
+                  }}
+                >
+                  <LockIcon sx={{ fontSize: 10 }} />
+                  <Typography variant="caption" sx={{ fontSize: '0.6rem', fontWeight: 700, lineHeight: 1.3 }}>
+                    READ-ONLY
+                  </Typography>
+                </Box>
+              )}
+            </Box>
+            <ArrowDropDownIcon sx={{ fontSize: 18, color: 'text.secondary' }} />
+          </Button>
+
+          <Menu
+            anchorEl={viewingAnchor}
+            open={Boolean(viewingAnchor)}
+            onClose={() => setViewingAnchor(null)}
+            anchorOrigin={{ horizontal: 'left', vertical: 'bottom' }}
+            transformOrigin={{ horizontal: 'left', vertical: 'top' }}
+          >
+            {/* Supporters are not patients: only granted patients appear here */}
+            {grants.map(g => (
+              <MenuItem
+                key={g.patient_id}
+                selected={activePatientId === g.patient_id}
+                onClick={() => {
+                  setActivePatientId(g.patient_id);
+                  setViewingAnchor(null);
+                }}
+              >
+                <Avatar src={g.picture_url ?? undefined} sx={{ width: 20, height: 20, mr: 1 }}>
+                  {(g.name ?? '?').charAt(0).toUpperCase()}
+                </Avatar>
+                {g.name ?? g.patient_id}
+              </MenuItem>
+            ))}
+          </Menu>
+        </Box>
+      )}
 
       <Divider sx={{ mx: 2, opacity: 0.4 }} />
 

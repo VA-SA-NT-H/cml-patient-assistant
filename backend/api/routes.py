@@ -96,7 +96,7 @@ async def update_message_endpoint(
     if session_id not in session_ids:
         raise HTTPException(status_code=403, detail="Not authorized")
     
-    updated = update_message(message_id, message.content)
+    updated = update_message(message_id, message.content, session_id=session_id)
     if not updated:
         raise HTTPException(status_code=404, detail="Message not found")
     
@@ -114,7 +114,7 @@ async def delete_message_endpoint(
     if session_id not in session_ids:
         raise HTTPException(status_code=403, detail="Not authorized")
     
-    deleted = delete_message_and_reply(message_id)
+    deleted = delete_message_and_reply(message_id, session_id=session_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Message not found")
     

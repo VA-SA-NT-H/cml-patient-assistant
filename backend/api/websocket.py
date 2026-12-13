@@ -1,5 +1,6 @@
 from fastapi import WebSocket, WebSocketDisconnect
 import json
+import logging
 import sys
 import os
 import asyncio
@@ -13,6 +14,12 @@ from encryption import decrypt_value
 from google import genai
 from google.genai import types
 from datetime import datetime, timedelta
+
+logger = logging.getLogger(__name__)
+
+# Frame hygiene limits (DoS / abuse guards on the chat socket)
+MAX_FRAME_CHARS = 20_000      # raw inbound JSON frame
+MAX_CHAT_CHARS = 4_000        # user chat message text
 
 SYSTEM_INSTRUCTION = """
 You are a specialized CML medical information assistant. You help patients understand their Chronic Myeloid Leukemia (CML) diagnosis, lab results, treatment options, and how to live well while on TKI therapy.
@@ -345,17 +352,79 @@ def parse_ai_response(full_response: str) -> dict:
         }
 
 
-async def chat_websocket(websocket: WebSocket, user_id: str):
+async def chat_websocket(websocket: WebSocket, user_id: str, email: str,
+                         requested_patient_id: str = None):
     await websocket.accept()
-    
+
+    # Per-connection throttle so one socket cannot drive unbounded LLM spend
+    from api.rate_limit import ConnectionLimiter
+    limiter = ConnectionLimiter(
+        max_per_window=20, window_seconds=60.0, min_interval_seconds=1.5,
+    )
+
+    async def _reject(message: str) -> None:
+        await websocket.send_json({"type": "error", "message": message})
+
     try:
         while True:
             data = await websocket.receive_text()
-            message_data = json.loads(data)
-            
+
+            # Frame hygiene: size cap + JSON validation
+            if len(data) > MAX_FRAME_CHARS:
+                await _reject("Message too long")
+                continue
+            try:
+                message_data = json.loads(data)
+            except (ValueError, TypeError):
+                await _reject("Invalid message format")
+                continue
+            if not isinstance(message_data, dict):
+                await _reject("Invalid message format")
+                continue
+
             if message_data.get("type") == "chat":
                 session_id = message_data.get("session_id")
                 user_message = message_data.get("message")
+
+                allowed, retry_after = limiter.allow()
+                if not allowed:
+                    await _reject(
+                        f"Too many messages — please wait {max(retry_after, 1):.0f}s"
+                    )
+                    continue
+
+                if not isinstance(user_message, str) or not user_message.strip():
+                    await _reject("Empty message")
+                    continue
+                if len(user_message) > MAX_CHAT_CHARS:
+                    await _reject("Message too long")
+                    continue
+
+                # 1) Session ownership: sessions are single-owner
+                if session_id:
+                    from database import get_session_owner
+                    if get_session_owner(session_id) != user_id:
+                        await websocket.close(code=4003, reason="Forbidden session")
+                        return
+
+                # 2) Re-resolve the grant per message so revocation cuts live chats
+                from api.access_guard import resolve_effective_patient
+                from fastapi import HTTPException
+                try:
+                    effective_patient_id = resolve_effective_patient(
+                        user_id, email, requested_patient_id)
+                except HTTPException:
+                    await websocket.send_json(
+                        {"type": "error", "content": "Access revoked"})
+                    continue
+                if effective_patient_id != user_id:
+                    from database import get_active_grant, touch_grant
+                    grant = get_active_grant(effective_patient_id, email)
+                    if not grant:
+                        await websocket.send_json(
+                            {"type": "error", "content": "Access revoked"})
+                        continue
+                    touch_grant(grant["id"], "last_chated_at")
                 
                 # Save user message to database
                 if session_id and user_message:
@@ -390,9 +459,23 @@ async def chat_websocket(websocket: WebSocket, user_id: str):
                 client = genai.Client(api_key=decrypted_key)
                 
                 # Always fetch patient data and inject into context
-                patient_data = get_patient_lab_data(user_id=user_id)
+                # (effective_patient_id: self, or the granted patient for caregivers)
+                patient_data = get_patient_lab_data(user_id=effective_patient_id)
                 knowledge_base = get_cml_knowledge_base()
                 patient_context = f"\n\n[CML KNOWLEDGE BASE]\n{knowledge_base}\n\n[PATIENT DATA - Always use this when answering questions about lab results, treatment progress, or milestones]\nLab Results: {json.dumps(patient_data['lab_results'], default=str)}\nTreatments: {json.dumps(patient_data['treatments'], default=str)}\nAchieved Milestones: {json.dumps(patient_data['milestones'], default=str)}\nCheckup Records: {json.dumps(patient_data['checkup_records'], default=str)}"
+
+                if effective_patient_id != user_id:
+                    from database import get_user_by_id
+                    patient_user = get_user_by_id(effective_patient_id) or {}
+                    patient_name = patient_user.get("name") or "the patient"
+                    patient_context += (
+                        f"\n\n[CAREGIVER VIEW] This conversation is with a caregiver who has "
+                        f"read-only access to {patient_name}'s records. The lab data above belongs "
+                        f"to {patient_name}, not to the person asking. Address the caregiver, make "
+                        f"clear the data is {patient_name}'s, remind them to keep their login secure "
+                        f"and not share their account, and keep every response informational and "
+                        f"non-diagnostic (never a diagnosis or a directive to change treatment)."
+                    )
                 
                 # Process with Gemini
                 config = types.GenerateContentConfig(
@@ -462,8 +545,13 @@ async def chat_websocket(websocket: WebSocket, user_id: str):
                 
     except WebSocketDisconnect:
         pass
-    except Exception as e:
-        await websocket.send_json({
-            "type": "error",
-            "message": str(e)
-        })
+    except Exception:
+        # Never echo internal error text to the client
+        logger.exception("WebSocket chat loop failed (user_id=%s)", user_id)
+        try:
+            await websocket.send_json({
+                "type": "error",
+                "message": "Something went wrong while generating a response. Please try again.",
+            })
+        except Exception:
+            pass  # socket already closed

@@ -18,16 +18,18 @@ _MEMORY_CHUNKS: List[str] = []
 
 
 def _get_embedding(text: str) -> Optional[List[float]]:
-    """Generate text embedding using Gemini API (text-embedding-004)."""
+    """Generate text embedding using Gemini API (gemini-embedding-001, 768 dims)."""
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         return None
     try:
         from google import genai
+        from google.genai import types
         client = genai.Client(api_key=api_key)
         response = client.models.embed_content(
-            model="text-embedding-004",
-            contents=text
+            model="gemini-embedding-001",
+            contents=text,
+            config=types.EmbedContentConfig(output_dimensionality=768),
         )
         if response and hasattr(response, "embedding") and response.embedding:
             return response.embedding.values
@@ -109,6 +111,8 @@ def ingest_pdf(file_path: str):
 
     db_url = os.environ.get("DATABASE_URL")
     if db_url and chunks:
+        conn = None
+        cursor = None
         try:
             import psycopg2
             conn = psycopg2.connect(db_url)
@@ -127,9 +131,15 @@ def ingest_pdf(file_path: str):
             count = cursor.fetchone()[0]
             if count == 0:
                 logger.info(f"Inserting {len(chunks)} guideline chunks into PostgreSQL...")
+                inserted = 0
                 for chunk in chunks:
                     emb = _get_embedding(chunk)
-                    if has_vector_col and emb:
+                    if emb is None:
+                        # Never store a row without an embedding: it would rank
+                        # as garbage and block re-ingestion (count > 0).
+                        logger.warning("Skipping chunk: embedding unavailable")
+                        continue
+                    if has_vector_col:
                         cursor.execute(
                             "INSERT INTO medical_guidelines (chunk_text, embedding) VALUES (%s, %s::vector);",
                             (chunk, emb)
@@ -137,14 +147,23 @@ def ingest_pdf(file_path: str):
                     else:
                         cursor.execute(
                             "INSERT INTO medical_guidelines (chunk_text, embedding_json) VALUES (%s, %s);",
-                            (chunk, json.dumps(emb) if emb else None)
+                            (chunk, json.dumps(emb))
                         )
+                    inserted += 1
                 conn.commit()
-                logger.info("PDF guidelines successfully stored in PostgreSQL.")
-            cursor.close()
-            conn.close()
+                if inserted:
+                    logger.info(f"PDF guidelines successfully stored in PostgreSQL ({inserted} chunks).")
+                else:
+                    logger.warning("No chunks stored: embeddings were unavailable.")
         except Exception as e:
+            if conn:
+                conn.rollback()
             logger.warning(f"PostgreSQL ingestion failed: {e}")
+        finally:
+            if cursor:
+                cursor.close()
+            if conn:
+                conn.close()
 
 
 def warm_up_embedding_model():

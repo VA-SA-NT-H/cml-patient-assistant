@@ -1,7 +1,10 @@
 import { useState } from 'react';
-import { Box, TextField, IconButton, Paper } from '@mui/material';
+import { Box, TextField, IconButton, Paper, Typography } from '@mui/material';
 import SendIcon from '@mui/icons-material/Send';
+import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined';
 import { useTheme } from '../theme/ThemeProvider';
+import { useReadOnly } from '../hooks/useReadOnly';
+import { useAuth } from '../context/AuthContext';
 
 interface ChatInputProps {
   onSendMessage: (message: string) => void;
@@ -11,6 +14,9 @@ interface ChatInputProps {
 export const ChatInput = ({ onSendMessage, disabled = false }: ChatInputProps) => {
   const [message, setMessage] = useState('');
   const { mode } = useTheme();
+  const readOnly = useReadOnly();
+  const { grants, activePatientId } = useAuth();
+  const viewingName = grants.find(g => g.patient_id === activePatientId)?.name ?? 'another patient';
 
   const handleSend = () => {
     if (message.trim() && !disabled) {
@@ -36,6 +42,27 @@ export const ChatInput = ({ onSendMessage, disabled = false }: ChatInputProps) =
         pt: 0.5,
       }}
     >
+      {/* C11: framing note when the assistant is answering about another patient's records */}
+      {readOnly && (
+        <Box
+          sx={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 0.75,
+            mb: 0.75,
+            px: 1,
+            py: 0.5,
+            borderRadius: 1.5,
+            bgcolor: 'rgba(232, 87, 58, 0.08)',
+          }}
+        >
+          <InfoOutlinedIcon sx={{ fontSize: 14, color: 'primary.main', flexShrink: 0 }} />
+          <Typography variant="caption" sx={{ color: 'text.secondary', fontSize: '0.7rem', lineHeight: 1.4 }}>
+            Assistant answers use <strong>{viewingName}'s</strong> records — informational only,
+            not a diagnosis or treatment advice.
+          </Typography>
+        </Box>
+      )}
       <Paper
         elevation={0}
         sx={{

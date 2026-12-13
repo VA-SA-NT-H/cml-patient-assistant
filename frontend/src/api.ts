@@ -2,9 +2,14 @@ const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 
 class ApiClient {
   private token: string | null = null;
+  private activePatientId: string | null = null;
 
   setToken(token: string | null) {
     this.token = token;
+  }
+
+  setActivePatient(id: string | null) {
+    this.activePatientId = id;
   }
 
   private async request(path: string, options: RequestInit = {}) {
@@ -16,17 +21,29 @@ class ApiClient {
       headers['Content-Type'] = 'application/json';
     }
 
+    // Cookie (HttpOnly) is the primary credential; Bearer token is the
+    // legacy transition fallback until the cookie-only path is verified.
     if (this.token) {
       headers['Authorization'] = `Bearer ${this.token}`;
     }
 
-    const response = await fetch(`${API_BASE}${path}`, {
+    // Scope requests to the effective patient (self, or a granted patient
+    // for caregivers). Reads AND writes carry it so the backend can enforce
+    // viewer/editor access on mutations.
+    let url = `${API_BASE}${path}`;
+    if (this.activePatientId && !path.includes('patient_id=')) {
+      url += `${path.includes('?') ? '&' : '?'}patient_id=${this.activePatientId}`;
+    }
+
+    const response = await fetch(url, {
       ...options,
+      credentials: 'include',
       headers
     });
 
     if (response.status === 401) {
       localStorage.removeItem('token');
+      this.token = null;
       window.location.href = '/login';
       throw new Error('Unauthorized');
     }
@@ -51,6 +68,13 @@ class ApiClient {
   async put(path: string, body: any) {
     return this.request(path, {
       method: 'PUT',
+      body: JSON.stringify(body)
+    });
+  }
+
+  async patch(path: string, body: any) {
+    return this.request(path, {
+      method: 'PATCH',
       body: JSON.stringify(body)
     });
   }
@@ -83,9 +107,83 @@ class ApiClient {
     return response.json();
   }
 
-  getWsUrl() {
+  // Caregiver access (invite -> accept -> view or edit, per grant role)
+  async inviteCaregiver(email: string, role: 'viewer' | 'editor' = 'viewer') {
+    return this.post('/api/access/invites', { email, role });
+  }
+
+  async updateInviteRole(id: number, role: 'viewer' | 'editor') {
+    return this.patch(`/api/access/invites/${id}`, { role });
+  }
+
+  async getInvites() {
+    const response = await this.get('/api/access/invites');
+    return response.json();
+  }
+
+  async deleteInvite(id: number) {
+    return this.delete(`/api/access/invites/${id}`);
+  }
+
+  async getIncomingInvites() {
+    const response = await this.get('/api/access/incoming');
+    return response.json();
+  }
+
+  async acceptInvite(id: number) {
+    return this.post(`/api/access/incoming/${id}/accept`);
+  }
+
+  async declineInvite(id: number) {
+    return this.post(`/api/access/incoming/${id}/decline`);
+  }
+
+  async getAccessPatients() {
+    const response = await this.get('/api/access/patients');
+    return response.json();
+  }
+
+  async getAccessActivity() {
+    const response = await this.get('/api/access/activity');
+    return response.json();
+  }
+
+  /** Build a full URL for raw fetch callers, scoped to the active patient. */
+  scopeUrl(path: string): string {
+    if (!this.activePatientId || path.includes('patient_id=')) {
+      return `${API_BASE}${path}`;
+    }
+    return `${API_BASE}${path}${path.includes('?') ? '&' : '?'}patient_id=${this.activePatientId}`;
+  }
+
+  /** Fetch a short-lived WS ticket from the backend (cookie-authenticated). */
+  async getWsTicket(): Promise<string | null> {
+    try {
+      const response = await this.post('/auth/ws-ticket');
+      if (!response.ok) return null;
+      const data = await response.json();
+      return data.ticket ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async getWsUrl(): Promise<string> {
     const wsBase = API_BASE.replace('http', 'ws');
-    return `${wsBase}/ws/chat?token=${this.token}`;
+    const patient = this.activePatientId
+      ? `patient_id=${encodeURIComponent(this.activePatientId)}`
+      : '';
+    // Preferred: short-lived ticket. Legacy fallback: raw JWT in query param
+    // (transition window only; remove after cookie auth is verified).
+    const ticket = await this.getWsTicket();
+    if (ticket) {
+      return `${wsBase}/ws/chat?ticket=${encodeURIComponent(ticket)}${patient ? `&${patient}` : ''}`;
+    }
+    if (this.token) {
+      return `${wsBase}/ws/chat?token=${encodeURIComponent(this.token)}${patient ? `&${patient}` : ''}`;
+    }
+    // Cookie-only: no query credentials; the server reads auth_token
+    return `${wsBase}/ws/chat${patient ? `?${patient}` : ''}`;
   }
 
   getBaseUrl() {

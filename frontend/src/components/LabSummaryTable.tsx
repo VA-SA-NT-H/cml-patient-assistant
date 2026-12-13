@@ -5,6 +5,7 @@ import EditIcon from '@mui/icons-material/Edit';
 import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
 import { useTheme } from '../theme/ThemeProvider';
 import { apiClient } from '../api';
+import { useCanEdit } from '../hooks/useCanEdit';
 import { formatDate } from '../utils/formatDate';
 
 interface LabResult {
@@ -80,6 +81,7 @@ interface Props {
 }
 
 export const LabSummaryTable = ({ onRefresh, data }: Props) => {
+  const readOnly = !useCanEdit();
   const { mode } = useTheme();
   const [editOpen, setEditOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -299,13 +301,13 @@ export const LabSummaryTable = ({ onRefresh, data }: Props) => {
                     ) : '—'}
                   </Box>
                   <Box component="td" sx={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                    <Tooltip title="Edit all">
-                      <IconButton size="small" onClick={() => handleEdit(date, results)}>
+                    <Tooltip title={readOnly ? "Read-only — you can't edit these records" : 'Edit all'}>
+                      <IconButton size="small" onClick={() => handleEdit(date, results)} disabled={readOnly}>
                         <EditIcon fontSize="small" />
                       </IconButton>
                     </Tooltip>
-                    <Tooltip title="Delete all">
-                      <IconButton size="small" onClick={() => handleDeleteDate(date, results)} sx={{ color: 'text.secondary' }}>
+                    <Tooltip title={readOnly ? "Read-only — you can't edit these records" : 'Delete all'}>
+                      <IconButton size="small" onClick={() => handleDeleteDate(date, results)} disabled={readOnly} sx={{ color: 'text.secondary' }}>
                         <DeleteOutlineIcon fontSize="small" />
                       </IconButton>
                     </Tooltip>

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import {
   Typography, Chip, IconButton, Box, Menu, MenuItem, ListItemIcon, ListItemText,
   Dialog, DialogTitle, DialogContent, DialogActions,
-  Button, TextField, CircularProgress,
+  Button, TextField, CircularProgress, Tooltip,
 } from '@mui/material';
 import MoreVertIcon from '@mui/icons-material/MoreVert';
 import EditOutlinedIcon from '@mui/icons-material/EditOutlined';
@@ -11,6 +11,7 @@ import MedicationIcon from '@mui/icons-material/Medication';
 import CalendarTodayIcon from '@mui/icons-material/CalendarToday';
 import NotesIcon from '@mui/icons-material/Notes';
 import { apiClient } from '../api';
+import { useCanEdit } from '../hooks/useCanEdit';
 import { formatDate } from '../utils/formatDate';
 import { useTheme } from '../theme/ThemeProvider';
 
@@ -33,6 +34,7 @@ const DRUGS = [
 ];
 
 export const TreatmentTimeline = ({ data }: { data: Treatment[] }) => {
+  const readOnly = !useCanEdit();
   const { mode } = useTheme();
   const [treatments, setTreatments] = useState<Treatment[]>(data);
   const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null);
@@ -251,15 +253,18 @@ export const TreatmentTimeline = ({ data }: { data: Treatment[] }) => {
                 )}
               </Box>
 
-              {/* Actions */}
+              {/* Actions (C10: visible but disabled in read-only mode) */}
               <Box sx={{ display: 'flex', alignItems: 'center', pr: 0.5 }}>
-                <IconButton
-                  size="small"
-                  onClick={(e) => handleMenuOpen(e, t)}
-                  sx={{ color: 'text.secondary' }}
-                >
-                  <MoreVertIcon sx={{ fontSize: 18 }} />
-                </IconButton>
+                <Tooltip title={readOnly ? "Read-only — you can't edit these records" : 'Treatment actions'}>
+                  <IconButton
+                    size="small"
+                    onClick={(e) => handleMenuOpen(e, t)}
+                    disabled={readOnly}
+                    sx={{ color: 'text.secondary' }}
+                  >
+                    <MoreVertIcon sx={{ fontSize: 18 }} />
+                  </IconButton>
+                </Tooltip>
               </Box>
             </Box>
           );

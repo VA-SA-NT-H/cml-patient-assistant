@@ -6,6 +6,7 @@ import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
 import CloseIcon from '@mui/icons-material/Close';
 import { useTheme } from '../theme/ThemeProvider';
 import { apiClient } from '../api';
+import { useCanEdit } from '../hooks/useCanEdit';
 import { formatDate } from '../utils/formatDate';
 
 interface MedicationEntry {
@@ -40,6 +41,7 @@ const serializeMedications = (meds: MedicationEntry[]): string | undefined => {
 };
 
 export const CheckupRecords = ({ data }: { data: CheckupRecord[] }) => {
+  const readOnly = !useCanEdit();
   const [records, setRecords] = useState<CheckupRecord[]>(data);
   const { mode } = useTheme();
   const [addOpen, setAddOpen] = useState(false);
@@ -223,14 +225,19 @@ export const CheckupRecords = ({ data }: { data: CheckupRecord[] }) => {
         >
           Checkup records
         </Typography>
-        <Button
-          size="small"
-          startIcon={<AddIcon />}
-          onClick={() => { resetForm(); setAddOpen(true); }}
-          sx={{ textTransform: 'none', fontSize: '0.75rem' }}
-        >
-          Add record
-        </Button>
+        <Tooltip title={readOnly ? "Read-only — you can't edit these records" : ''}>
+          <span>
+            <Button
+              size="small"
+              startIcon={<AddIcon />}
+              onClick={() => { resetForm(); setAddOpen(true); }}
+              disabled={readOnly}
+              sx={{ textTransform: 'none', fontSize: '0.75rem' }}
+            >
+              Add record
+            </Button>
+          </span>
+        </Tooltip>
       </Box>
 
       {records.length === 0 ? (
@@ -272,13 +279,13 @@ export const CheckupRecords = ({ data }: { data: CheckupRecord[] }) => {
                     )}
                   </Box>
                   <Box>
-                    <Tooltip title="Edit">
-                      <IconButton size="small" onClick={() => handleEdit(r)}>
+                    <Tooltip title={readOnly ? "Read-only — you can't edit these records" : 'Edit'}>
+                      <IconButton size="small" onClick={() => handleEdit(r)} disabled={readOnly}>
                         <EditIcon fontSize="small" />
                       </IconButton>
                     </Tooltip>
-                    <Tooltip title="Delete">
-                      <IconButton size="small" onClick={() => handleDelete(r)}>
+                    <Tooltip title={readOnly ? "Read-only — you can't edit these records" : 'Delete'}>
+                      <IconButton size="small" onClick={() => handleDelete(r)} disabled={readOnly}>
                         <DeleteOutlineIcon fontSize="small" />
                       </IconButton>
                     </Tooltip>
