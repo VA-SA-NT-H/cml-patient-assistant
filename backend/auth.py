@@ -1,18 +1,97 @@
 import os
+import logging
 from datetime import datetime, timedelta
+from dotenv import load_dotenv
+
+# Load .env before reading JWT_SECRET at import time (env must win if already exported)
+load_dotenv()
+
 from jose import JWTError, jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
+
+logger = logging.getLogger(__name__)
 
 # Configuration
 JWT_SECRET = os.getenv("JWT_SECRET")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRATION_HOURS = 24
+WS_TICKET_TTL_SECONDS = 120
 
-if not JWT_SECRET:
-    raise RuntimeError("JWT_SECRET environment variable is required")
+# Values that are obviously unconfigured (copied straight from .env.example)
+_PLACEHOLDER_SECRETS = {
+    "your_jwt_secret_here_make_it_long_and_random",
+    "your_jwt_secret_here",
+    "changeme",
+    "change_me",
+    "dev-secret",
+    "secret",
+    "password",
+}
 
-security = HTTPBearer()
+
+def _environment() -> str:
+    return os.getenv("ENVIRONMENT", os.getenv("ENV", "development")).strip().lower()
+
+
+def _validate_jwt_secret(secret: str) -> None:
+    """Reject obviously-unconfigured secrets; warn on weak ones.
+
+    Production fails fast on placeholders (that value is public in the repo).
+    Weak-but-unique secrets only warn, so an existing deployment is not
+    bricked by a length policy change.
+    """
+    if not secret:
+        raise RuntimeError("JWT_SECRET environment variable is required")
+
+    lowered = secret.strip().lower()
+    is_placeholder = (
+        lowered in _PLACEHOLDER_SECRETS
+        or lowered.startswith("your_")
+        or "replace_me" in lowered
+    )
+    production = _environment() == "production"
+
+    if is_placeholder:
+        message = (
+            "JWT_SECRET is a placeholder value. Generate a real one with: "
+            "python -c \"import secrets; print(secrets.token_urlsafe(48))\""
+        )
+        if production:
+            raise RuntimeError(message)
+        logger.warning(message)
+    elif len(secret) < 32:
+        message = (
+            f"JWT_SECRET is only {len(secret)} characters long; "
+            "use at least 32 random characters."
+        )
+        if production:
+            raise RuntimeError(message)
+        logger.warning(message)
+
+
+_validate_jwt_secret(JWT_SECRET)
+
+security = HTTPBearer(auto_error=False)  # auto_error=False so we can fall back to cookie auth
+
+# Single-purpose, short-lived ticket for WebSocket auth (kept out of URLs/logs
+# as a full JWT; the browser fetches one right before connecting).
+_ws_ticket_serializer = URLSafeTimedSerializer(JWT_SECRET, salt="ws-ticket")
+
+
+def create_ws_ticket(user_id: str) -> str:
+    return _ws_ticket_serializer.dumps({"sub": user_id})
+
+
+def verify_ws_ticket(ticket: str) -> str | None:
+    """Return user_id if the ticket is valid and unexpired, else None."""
+    try:
+        data = _ws_ticket_serializer.loads(ticket, max_age=WS_TICKET_TTL_SECONDS)
+    except (BadSignature, SignatureExpired):
+        return None
+    sub = data.get("sub") if isinstance(data, dict) else None
+    return sub or None
 
 def create_jwt_token(user_id: str, email: str, name: str = None) -> str:
     """Create a JWT token for authenticated user."""
@@ -32,23 +111,64 @@ def verify_jwt_token(token: str) -> dict:
     except JWTError:
         return None
 
-async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> str:
-    """FastAPI dependency to extract user_id from JWT token."""
-    token = credentials.credentials
+
+def _extract_token(request: Request,
+                   credentials: HTTPAuthorizationCredentials | None) -> str | None:
+    """Token extraction order: Authorization Bearer > HttpOnly cookie > (WS) query param."""
+    if credentials and credentials.credentials:
+        return credentials.credentials
+    if request is not None:
+        cookie_token = request.cookies.get("auth_token")
+        if cookie_token:
+            return cookie_token
+        query_token = request.query_params.get("token")
+        if query_token:
+            return query_token
+    return None
+
+
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    request: Request = None,
+) -> str:
+    """FastAPI dependency to extract user_id from JWT (Bearer header or HttpOnly cookie)."""
+    token = _extract_token(request, credentials)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
     payload = verify_jwt_token(token)
-    
+
     if not payload:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token",
             headers={"WWW-Authenticate": "Bearer"}
         )
-    
+
     user_id = payload.get("sub")
     if not user_id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token payload"
         )
-    
+
     return user_id
+
+
+async def get_current_user_info(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    request: Request = None,
+) -> dict:
+    """Return user_id and email from the JWT for access-control decisions."""
+    token = _extract_token(request, credentials)
+    payload = verify_jwt_token(token) if token else None
+    if not payload or not payload.get("sub"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+    return {"user_id": payload["sub"], "email": (payload.get("email") or "").strip().lower()}

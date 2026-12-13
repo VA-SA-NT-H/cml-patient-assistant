@@ -1,8 +1,8 @@
 import { useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Box, Typography, Button, Paper } from '@mui/material';
-import GoogleIcon from '@mui/icons-material/Google';
+import { Box, Typography, Button, Paper, Stack } from '@mui/material';
 import LocalHospitalIcon from '@mui/icons-material/LocalHospital';
+import PeopleOutlineIcon from '@mui/icons-material/PeopleOutline';
 import { useAuth } from '../context/AuthContext';
 
 export const LoginPage = () => {
@@ -11,16 +11,20 @@ export const LoginPage = () => {
   const { login, isAuthenticated, setToken } = useAuth();
 
   useEffect(() => {
+    // New OAuth flow delivers the session via HttpOnly cookie (no ?token=).
+    // Legacy transition: still accept ?token= once, then scrub it from history.
     const token = searchParams.get('token');
     if (token) {
       setToken(token);
-      navigate('/');
+      navigate('/', { replace: true });
+      return;
     }
-  }, [searchParams, setToken, navigate]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams]);
 
   useEffect(() => {
     if (isAuthenticated) {
-      navigate('/');
+      navigate('/', { replace: true });
     }
   }, [isAuthenticated, navigate]);
 
@@ -68,22 +72,44 @@ export const LoginPage = () => {
           Your personalized CML management companion
         </Typography>
 
-        <Button
-          variant="contained"
-          startIcon={<GoogleIcon />}
-          onClick={login}
-          fullWidth
-          size="large"
-          sx={{
-            py: 1.5,
-            textTransform: 'none',
-            fontSize: '1rem',
-          }}
-        >
-          Sign in with Google
-        </Button>
+        <Stack spacing={2}>
+          <Button
+            variant="contained"
+            startIcon={<LocalHospitalIcon />}
+            onClick={() => login('patient')}
+            fullWidth
+            size="large"
+            sx={{
+              py: 1.5,
+              textTransform: 'none',
+              fontSize: '1rem',
+            }}
+          >
+            Continue as patient
+          </Button>
+          <Button
+            variant="outlined"
+            startIcon={<PeopleOutlineIcon />}
+            onClick={() => login('support')}
+            fullWidth
+            size="large"
+            sx={{
+              py: 1.5,
+              textTransform: 'none',
+              fontSize: '1rem',
+            }}
+          >
+            Continue as supporter
+          </Button>
+        </Stack>
 
         <Typography variant="caption" color="text.secondary" sx={{ mt: 3, display: 'block' }}>
+          Patient: track your own labs and treatment.
+          <br />
+          Supporter: view a patient&apos;s dashboard once they invite you.
+        </Typography>
+
+        <Typography variant="caption" color="text.secondary" sx={{ mt: 2, display: 'block' }}>
           Secure authentication powered by Google OAuth
         </Typography>
       </Paper>

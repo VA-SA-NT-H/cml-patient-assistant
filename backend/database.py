@@ -2,6 +2,11 @@ import os
 import psycopg2
 import psycopg2.extras
 from datetime import datetime
+from dotenv import load_dotenv
+
+# Load .env before capturing DATABASE_URL at import time
+load_dotenv()
+
 from encryption import encrypt_value, decrypt_value
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
@@ -14,18 +19,26 @@ def get_db_connection():
     return conn
 
 
-def create_user(user_id: str, email: str, name: str = None, picture_url: str = None) -> dict:
-    """Create or update a user from Google OAuth."""
+def create_user(user_id: str, email: str, name: str = None, picture_url: str = None,
+                login_intent: str = None) -> dict:
+    """Create or update a user from Google OAuth.
+
+    login_intent ('patient' | 'support') is the role chosen at login; it is
+    only overwritten when provided, so plain profile refreshes keep it.
+    """
+    if login_intent not in (None, "patient", "support"):
+        raise ValueError(f"Invalid login intent: {login_intent}")
     conn = get_db_connection()
     cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     cursor.execute("""
-        INSERT INTO users (user_id, email, name, picture_url, created_at, last_login)
-        VALUES (%s, %s, %s, %s, NOW(), NOW())
+        INSERT INTO users (user_id, email, name, picture_url, created_at, last_login, login_intent)
+        VALUES (%s, %s, %s, %s, NOW(), NOW(), COALESCE(%s, 'patient'))
         ON CONFLICT(user_id) DO UPDATE SET
             last_login = NOW(),
             name = COALESCE(EXCLUDED.name, users.name),
-            picture_url = COALESCE(EXCLUDED.picture_url, users.picture_url)
-    """, (user_id, email, name, picture_url))
+            picture_url = COALESCE(EXCLUDED.picture_url, users.picture_url),
+            login_intent = COALESCE(%s, users.login_intent)
+    """, (user_id, email, name, picture_url, login_intent, login_intent))
     conn.commit()
     user = get_user_by_id(user_id)
     conn.close()
@@ -50,6 +63,307 @@ def get_user_by_email(email: str) -> dict:
     row = cursor.fetchone()
     conn.close()
     return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Caregiver access grants (invite -> pending -> accepted / declined / revoked)
+# ---------------------------------------------------------------------------
+
+def _get_grant_row(patient_id: str, email: str) -> dict:
+    """Get a grant row by patient + caregiver email regardless of status."""
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cursor.execute(
+        "SELECT * FROM access_grants WHERE patient_id = %s AND caregiver_email = %s",
+        (patient_id, email),
+    )
+    row = cursor.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def get_grant(invite_id: int) -> dict:
+    """Get a single grant by id."""
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cursor.execute("SELECT * FROM access_grants WHERE id = %s", (invite_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def create_invite(patient_id: str, email: str, role: str = "viewer") -> dict:
+    """Create (or reactivate) a pending invite for a caregiver email.
+
+    role: 'viewer' (read-only) or 'editor' (may edit the patient's records).
+    Raises ValueError for self-invites, an invalid role, or when an invite
+    is already pending/accepted.
+    """
+    email = email.strip().lower()
+    if role not in ("viewer", "editor"):
+        raise ValueError("Invalid role")
+    patient = get_user_by_id(patient_id) or {}
+    if email == (patient.get("email") or "").strip().lower():
+        raise ValueError("Cannot invite yourself")
+    existing = _get_grant_row(patient_id, email)
+    if existing and existing["status"] in ("pending", "accepted"):
+        raise ValueError("Invite already exists")
+    # No row, or previous row was revoked -> upsert to pending
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cursor.execute(
+        """
+        INSERT INTO access_grants (patient_id, caregiver_email, status, role)
+        VALUES (%s, %s, 'pending', %s)
+        ON CONFLICT (patient_id, caregiver_email)
+        DO UPDATE SET status = 'pending', role = EXCLUDED.role, updated_at = NOW()
+        RETURNING *
+        """,
+        (patient_id, email, role),
+    )
+    row = cursor.fetchone()
+    conn.commit()
+    conn.close()
+    return dict(row)
+
+
+def update_invite_role(invite_id: int, patient_id: str, role: str) -> dict:
+    """Change the access role (viewer/editor) of a pending or accepted grant.
+
+    Scoped to the owning patient. Raises ValueError for an invalid role;
+    returns None when the grant does not exist, belongs to another patient,
+    or is already revoked.
+    """
+    if role not in ("viewer", "editor"):
+        raise ValueError("Invalid role")
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cursor.execute(
+        """
+        UPDATE access_grants
+        SET role = %s, updated_at = NOW()
+        WHERE id = %s AND patient_id = %s AND status IN ('pending', 'accepted')
+        RETURNING *
+        """,
+        (role, invite_id, patient_id),
+    )
+    row = cursor.fetchone()
+    conn.commit()
+    conn.close()
+    return dict(row) if row else None
+
+
+def get_invites(patient_id: str) -> list:
+    """Outgoing invites for a patient (pending + accepted) with caregiver info."""
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cursor.execute(
+        """
+        SELECT g.*, u.name AS caregiver_name, u.picture_url AS caregiver_picture_url
+        FROM access_grants g
+        LEFT JOIN users u ON LOWER(u.email) = g.caregiver_email
+        WHERE g.patient_id = %s AND g.status IN ('pending', 'accepted')
+        ORDER BY g.created_at DESC
+        """,
+        (patient_id,),
+    )
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+
+def delete_invite(invite_id: int, patient_id: str) -> bool:
+    """Revoke/withdraw an invite. Scoped to the owning patient.
+
+    Sets status='revoked' (so a later re-invite can reactivate it) and
+    recomputes the caregiver's role. Returns False when not found.
+    """
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cursor.execute(
+        """
+        UPDATE access_grants
+        SET status = 'revoked', updated_at = NOW()
+        WHERE id = %s AND patient_id = %s AND status != 'revoked'
+        RETURNING caregiver_email
+        """,
+        (invite_id, patient_id),
+    )
+    row = cursor.fetchone()
+    conn.commit()
+    conn.close()
+    if not row:
+        return False
+    caregiver = get_user_by_email(dict(row)["caregiver_email"])
+    if caregiver:
+        recompute_user_role(caregiver["user_id"])
+    return True
+
+
+def get_incoming_invites(email: str) -> list:
+    """Pending invites addressed to a caregiver email, with patient info."""
+    email = email.strip().lower()
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cursor.execute(
+        """
+        SELECT g.id, g.patient_id, g.role, g.created_at,
+               u.name AS patient_name, u.picture_url AS patient_picture_url
+        FROM access_grants g
+        JOIN users u ON u.user_id = g.patient_id
+        WHERE g.caregiver_email = %s AND g.status = 'pending'
+        ORDER BY g.created_at DESC
+        """,
+        (email,),
+    )
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+
+def accept_invite(invite_id: int, email: str) -> dict:
+    """Accept a pending invite. Email must match the invitee.
+
+    Raises ValueError when the invite is missing, not pending, or belongs
+    to a different email.
+    """
+    email = email.strip().lower()
+    row = get_grant(invite_id)
+    if not row or row["status"] != "pending" or row["caregiver_email"] != email:
+        raise ValueError("Invite not found")
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cursor.execute(
+        "UPDATE access_grants SET status = 'accepted', updated_at = NOW() WHERE id = %s RETURNING *",
+        (invite_id,),
+    )
+    updated = dict(cursor.fetchone())
+    conn.commit()
+    conn.close()
+    caregiver = get_user_by_email(email)
+    if caregiver:
+        recompute_user_role(caregiver["user_id"])
+    return updated
+
+
+def decline_invite(invite_id: int, email: str) -> bool:
+    """Decline a pending invite by deleting the row. Returns False when not found."""
+    email = email.strip().lower()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "DELETE FROM access_grants WHERE id = %s AND caregiver_email = %s AND status = 'pending'",
+        (invite_id, email),
+    )
+    deleted = cursor.rowcount
+    conn.commit()
+    conn.close()
+    return deleted > 0
+
+
+def get_active_grants_for_caregiver(email: str) -> list:
+    """All accepted grants where this email is the caregiver."""
+    email = email.strip().lower()
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cursor.execute(
+        "SELECT * FROM access_grants WHERE caregiver_email = %s AND status = 'accepted' ORDER BY created_at",
+        (email,),
+    )
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+
+def get_active_grants_for_patient(patient_id: str) -> list:
+    """All accepted grants where this patient is the data owner."""
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cursor.execute(
+        "SELECT * FROM access_grants WHERE patient_id = %s AND status = 'accepted' ORDER BY created_at",
+        (patient_id,),
+    )
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+
+def get_active_grant(patient_id: str, email: str) -> dict:
+    """Accepted grant for a patient/caregiver pair, or None."""
+    email = email.strip().lower()
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cursor.execute(
+        """
+        SELECT * FROM access_grants
+        WHERE patient_id = %s AND caregiver_email = %s AND status = 'accepted'
+        """,
+        (patient_id, email),
+    )
+    row = cursor.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def touch_grant(grant_id: int, field: str) -> None:
+    """Update last_viewed_at or last_chated_at on a grant."""
+    if field not in ("last_viewed_at", "last_chated_at"):
+        raise ValueError(f"Invalid activity field: {field}")
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        f"UPDATE access_grants SET {field} = NOW() WHERE id = %s",
+        (grant_id,),
+    )
+    conn.commit()
+    conn.close()
+
+
+def recompute_user_role(user_id: str) -> str:
+    """Recompute users.role from login intent, accepted grants and own lab data.
+
+    intent 'support' -> always 'support' (read-only supporter account).
+    otherwise (default 'patient'): 0 accepted grants -> 'patient';
+    >0 with own lab_results -> 'both'; >0 without -> 'support'.
+    """
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cursor.execute("SELECT login_intent FROM users WHERE user_id = %s", (user_id,))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        return "patient"
+    if (row["login_intent"] or "patient") == "support":
+        cursor.execute("UPDATE users SET role = 'support' WHERE user_id = %s", (user_id,))
+        conn.commit()
+        conn.close()
+        return "support"
+    cursor.execute(
+        """
+        SELECT COUNT(*) AS n FROM access_grants
+        WHERE caregiver_email = (SELECT email FROM users WHERE user_id = %s)
+          AND status = 'accepted'
+        """,
+        (user_id,),
+    )
+    accepted = cursor.fetchone()["n"]
+    cursor.execute("SELECT COUNT(*) AS n FROM lab_results WHERE user_id = %s", (user_id,))
+    own = cursor.fetchone()["n"]
+    role = "patient" if accepted == 0 else ("both" if own > 0 else "support")
+    cursor.execute("UPDATE users SET role = %s WHERE user_id = %s", (role, user_id))
+    conn.commit()
+    conn.close()
+    return role
+
+
+def get_session_owner(session_id: str) -> str:
+    """Return the user_id that owns a session, or None."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT user_id FROM sessions WHERE session_id = %s", (session_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return row[0] if row else None
 
 
 def init_db():
@@ -146,6 +460,25 @@ def init_db():
             )
         ''')
 
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS access_grants (
+                id SERIAL PRIMARY KEY,
+                patient_id TEXT NOT NULL REFERENCES users(user_id),
+                caregiver_email TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('pending','accepted','revoked')),
+                last_viewed_at TIMESTAMPTZ,
+                last_chated_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE(patient_id, caregiver_email)
+            )
+        ''')
+
+        cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'patient'")
+        cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS login_intent TEXT NOT NULL DEFAULT 'patient'")
+        # Grant access level: 'viewer' (read-only) or 'editor' (may edit records)
+        cursor.execute("ALTER TABLE access_grants ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'viewer'")
+
         # Indexes for performance on user_id lookups
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_lab_results_user_id ON lab_results(user_id)')
@@ -153,11 +486,13 @@ def init_db():
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_checkup_records_user_id ON checkup_records(user_id)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_user_settings_user_id ON user_settings(user_id)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_checkup_reminders_user_id ON checkup_reminders(user_id)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_access_grants_caregiver_email ON access_grants(caregiver_email)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_access_grants_patient_id ON access_grants(patient_id)')
 
         conn.commit()
         conn.close()
         print("[init_db] Database initialized successfully")
-        
+
         # Run cleanup and migration
         try:
             cleanup_expired_reminders()
@@ -165,6 +500,7 @@ def init_db():
         except Exception as e:
             print(f"[init_db] Cleanup/migration warning: {e}")
     except Exception as e:
+        # Loud, but non-fatal: the app can still serve /health, while requests fail loudly.
         print(f"[init_db] WARNING: Database initialization failed: {e}")
         print("[init_db] The app will continue starting. Tables will be created on first successful connection.")
 
@@ -217,31 +553,36 @@ def get_session_messages(session_id: str):
     return [{"id": id, "role": role, "content": content} for id, role, content in messages]
 
 
-def update_message(message_id: int, content: str) -> bool:
-    """Updates a message's content. Returns True if updated."""
+def update_message(message_id: int, content: str, session_id: str) -> bool:
+    """Updates a message's content, scoped to its session. Returns True if updated."""
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("UPDATE messages SET content = %s WHERE id = %s", (content, message_id))
+    cursor.execute(
+        "UPDATE messages SET content = %s WHERE id = %s AND session_id = %s",
+        (content, message_id, session_id),
+    )
     updated = cursor.rowcount > 0
     conn.commit()
     conn.close()
     return updated
 
 
-def delete_message_and_reply(message_id: int) -> bool:
-    """Deletes a message and the next AI reply in sequence. Returns True if deleted."""
+def delete_message_and_reply(message_id: int, session_id: str) -> bool:
+    """Deletes a message and the next AI reply in sequence, scoped to its session.
+    Returns True if deleted."""
     conn = get_db_connection()
     cursor = conn.cursor()
-    
-    # Get the message to find its session
-    cursor.execute("SELECT session_id FROM messages WHERE id = %s", (message_id,))
+
+    # Get the message, only if it belongs to the expected session (ownership scope)
+    cursor.execute(
+        "SELECT session_id FROM messages WHERE id = %s AND session_id = %s",
+        (message_id, session_id),
+    )
     result = cursor.fetchone()
     if not result:
         conn.close()
         return False
-    
-    session_id = result[0]
-    
+
     # Get all messages in order to find the next AI reply
     cursor.execute(
         "SELECT id, role FROM messages WHERE session_id = %s ORDER BY id",

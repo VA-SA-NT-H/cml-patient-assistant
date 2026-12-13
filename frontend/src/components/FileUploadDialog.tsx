@@ -44,7 +44,7 @@ export const FileUploadDialog = ({ open, onClose, onSaved }: Props) => {
       formData.append('file', file);
       const endpoint = getUploadEndpoint(file.name);
       const token = localStorage.getItem('token');
-      const response = await fetch(`${apiClient.getBaseUrl()}${endpoint}`, {
+      const response = await fetch(apiClient.scopeUrl(endpoint), {
         method: 'POST',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
         body: formData,

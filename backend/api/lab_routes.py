@@ -1,5 +1,5 @@
-from fastapi import APIRouter, HTTPException, UploadFile, File, Depends
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, UploadFile, File, Depends, Request
+from pydantic import BaseModel, field_validator
 from typing import List, Optional
 import sys
 import os
@@ -18,17 +18,89 @@ from api.upload_parser import parse_csv, parse_pdf, parse_image
 from lab_warnings import check_trends
 from datetime import datetime
 from auth import get_current_user
+from api.access_guard import require_patient_access, require_patient_role, require_edit_access
+from api.rate_limit import rate_limit
 
 router = APIRouter(prefix="/api", tags=["lab-results"])
 
+# Upload hard limits (P0 safety caps)
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_CSV_ROWS = 1000
+MAX_PDF_PAGES = 50
+
+
+async def _read_capped(file: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
+    """Read an upload with a hard size cap, rejecting oversized files early."""
+    size = file.size if getattr(file, "size", None) is not None else None
+    if size is not None and size > max_bytes:
+        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
+    content = await file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
+    return content
+
+
+def _require_magic(content: bytes, allowed_exts: tuple, filename: str) -> str:
+    """Check extension and magic bytes; return lowercased extension."""
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext not in allowed_exts:
+        raise HTTPException(status_code=400, detail=f"Unsupported file type '{ext}'. Allowed: {', '.join(allowed_exts)}")
+    if ext == ".csv":
+        if not (content.startswith(b"\xef\xbb\xbf") or content.lstrip()[:1].isalpha()):
+            raise HTTPException(status_code=400, detail="File does not look like a CSV")
+    elif ext == ".pdf":
+        if not content.startswith(b"%PDF"):
+            raise HTTPException(status_code=400, detail="File is not a valid PDF")
+    elif ext in (".png", ".jpg", ".jpeg", ".webp"):
+        sigs = {
+            ".png": b"\x89PNG\r\n\x1a\n",
+            ".jpg": b"\xff\xd8\xff",
+            ".jpeg": b"\xff\xd8\xff",
+            ".webp": b"RIFF",
+        }
+        if not content.startswith(sigs[ext]):
+            raise HTTPException(status_code=400, detail="File is not a valid image")
+    return ext
+
 
 class LabResultCreate(BaseModel):
-    test_type: Optional[str] = None
-    value: Optional[str] = None
-    unit: Optional[str] = None
+    test_type: str
+    value: str
+    unit: str = ""
     reference_range: Optional[str] = None
-    test_date: Optional[str] = None
+    test_date: str
     notes: Optional[str] = None
+
+    @field_validator("test_type", "value", "test_date")
+    @classmethod
+    def _required_nonempty(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("must not be empty")
+        return v.strip()
+
+    @field_validator("value")
+    @classmethod
+    def _numeric_or_censored(cls, v: str) -> str:
+        # Accept plain numerics and common censored forms like "<0.0032" or "ND"
+        s = v.strip()
+        body = s[1:] if s and s[0] in "<>" else s
+        if body.upper() in ("ND", "NOT DETECTED"):
+            return s
+        try:
+            float(body)
+        except ValueError:
+            raise ValueError(f"value must be numeric (got '{v}')")
+        return s
+
+    @field_validator("test_date")
+    @classmethod
+    def _iso_date(cls, v: str) -> str:
+        from datetime import datetime as _dt
+        try:
+            _dt.strptime(v.strip(), "%Y-%m-%d")
+        except ValueError:
+            raise ValueError(f"test_date must be YYYY-MM-DD (got '{v}')")
+        return v.strip()
 
 
 class LabResultUpdate(BaseModel):
@@ -38,6 +110,33 @@ class LabResultUpdate(BaseModel):
     reference_range: Optional[str] = None
     test_date: Optional[str] = None
     notes: Optional[str] = None
+
+    @field_validator("value")
+    @classmethod
+    def _value_numeric_or_censored(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        s = v.strip()
+        body = s[1:] if s and s[0] in "<>" else s
+        if body.upper() in ("ND", "NOT DETECTED"):
+            return s
+        try:
+            float(body)
+        except ValueError:
+            raise ValueError(f"value must be numeric (got '{v}')")
+        return s
+
+    @field_validator("test_date")
+    @classmethod
+    def _value_iso_date(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        from datetime import datetime as _dt
+        try:
+            _dt.strptime(v.strip(), "%Y-%m-%d")
+        except ValueError:
+            raise ValueError(f"test_date must be YYYY-MM-DD (got '{v}')")
+        return v.strip()
 
 
 class LabResultResponse(BaseModel):
@@ -52,13 +151,13 @@ class LabResultResponse(BaseModel):
 
 
 @router.get("/lab-results", response_model=List[LabResultResponse])
-async def list_lab_results(test_type: Optional[str] = None, user_id: str = Depends(get_current_user)):
-    results = get_lab_results(test_type, user_id=user_id)
+async def list_lab_results(test_type: Optional[str] = None, patient_id: str = Depends(require_patient_access)):
+    results = get_lab_results(test_type, user_id=patient_id)
     return [LabResultResponse(**r) for r in results]
 
 
 @router.post("/lab-results", response_model=LabResultResponse)
-async def create_lab_result(result: LabResultCreate, user_id: str = Depends(get_current_user)):
+async def create_lab_result(result: LabResultCreate, user_id: str = Depends(require_edit_access)):
     row_id = save_lab_result(
         test_type=result.test_type,
         value=result.value,
@@ -76,7 +175,7 @@ async def create_lab_result(result: LabResultCreate, user_id: str = Depends(get_
 
 
 @router.put("/lab-results/{result_id}")
-async def update_lab_result_endpoint(result_id: int, result: LabResultUpdate, user_id: str = Depends(get_current_user)):
+async def update_lab_result_endpoint(result_id: int, result: LabResultUpdate, user_id: str = Depends(require_edit_access)):
     # Verify result belongs to user
     user_results = get_lab_results(user_id=user_id)
     result_ids = [r["id"] for r in user_results]
@@ -88,7 +187,7 @@ async def update_lab_result_endpoint(result_id: int, result: LabResultUpdate, us
 
 
 @router.delete("/lab-results/{result_id}")
-async def delete_lab_result_endpoint(result_id: int, user_id: str = Depends(get_current_user)):
+async def delete_lab_result_endpoint(result_id: int, user_id: str = Depends(require_edit_access)):
     # Verify result belongs to user
     user_results = get_lab_results(user_id=user_id)
     result_ids = [r["id"] for r in user_results]
@@ -124,13 +223,13 @@ class TreatmentResponse(BaseModel):
 
 
 @router.get("/treatments", response_model=List[TreatmentResponse])
-async def list_treatments(user_id: str = Depends(get_current_user)):
-    treatments = get_treatments(user_id=user_id)
+async def list_treatments(patient_id: str = Depends(require_patient_access)):
+    treatments = get_treatments(user_id=patient_id)
     return [TreatmentResponse(**t) for t in treatments]
 
 
 @router.post("/treatments", response_model=TreatmentResponse)
-async def create_treatment(treatment: TreatmentCreate, user_id: str = Depends(get_current_user)):
+async def create_treatment(treatment: TreatmentCreate, user_id: str = Depends(require_edit_access)):
     row_id = save_treatment(
         drug_name=treatment.drug_name,
         dosage_mg=treatment.dosage_mg,
@@ -147,7 +246,7 @@ async def create_treatment(treatment: TreatmentCreate, user_id: str = Depends(ge
 
 
 @router.put("/treatments/{treatment_id}")
-async def update_treatment_endpoint(treatment_id: int, treatment: TreatmentUpdate, user_id: str = Depends(get_current_user)):
+async def update_treatment_endpoint(treatment_id: int, treatment: TreatmentUpdate, user_id: str = Depends(require_edit_access)):
     # Verify treatment belongs to user
     user_treatments = get_treatments(user_id=user_id)
     treatment_ids = [t["id"] for t in user_treatments]
@@ -159,7 +258,7 @@ async def update_treatment_endpoint(treatment_id: int, treatment: TreatmentUpdat
 
 
 @router.delete("/treatments/{treatment_id}")
-async def delete_treatment_endpoint(treatment_id: int, user_id: str = Depends(get_current_user)):
+async def delete_treatment_endpoint(treatment_id: int, user_id: str = Depends(require_edit_access)):
     # Verify treatment belongs to user
     user_treatments = get_treatments(user_id=user_id)
     treatment_ids = [t["id"] for t in user_treatments]
@@ -176,32 +275,83 @@ class BulkLabResult(BaseModel):
     test_date: str
     notes: Optional[str] = None
 
+    @field_validator("test_type", "value", "test_date")
+    @classmethod
+    def _required_nonempty(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("must not be empty")
+        return v.strip()
+
+    @field_validator("value")
+    @classmethod
+    def _numeric_or_censored(cls, v: str) -> str:
+        s = v.strip()
+        body = s[1:] if s and s[0] in "<>" else s
+        if body.upper() in ("ND", "NOT DETECTED"):
+            return s
+        try:
+            float(body)
+        except ValueError:
+            raise ValueError(f"value must be numeric (got '{v}')")
+        return s
+
+    @field_validator("test_date")
+    @classmethod
+    def _iso_date(cls, v: str) -> str:
+        from datetime import datetime as _dt
+        try:
+            _dt.strptime(v.strip(), "%Y-%m-%d")
+        except ValueError:
+            raise ValueError(f"test_date must be YYYY-MM-DD (got '{v}')")
+        return v.strip()
+
 
 class BulkCreate(BaseModel):
     results: List[BulkLabResult]
 
 
 @router.post("/upload-csv")
-async def upload_csv(file: UploadFile = File(...), _user_id: str = Depends(get_current_user)):
-    content = await file.read()
-    text = content.decode("utf-8")
+async def upload_csv(
+    request: Request,
+    file: UploadFile = File(...),
+    _rl: None = Depends(rate_limit(10, 60.0, "upload_csv")),
+    _user_id: str = Depends(require_edit_access),
+):
+    content = await _read_capped(file)
+    _require_magic(content, (".csv",), file.filename or "")
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail="CSV must be UTF-8 encoded")
     return parse_csv(text)
 
 
 @router.post("/upload-pdf")
-async def upload_pdf(file: UploadFile = File(...), _user_id: str = Depends(get_current_user)):
-    content = await file.read()
+async def upload_pdf(
+    request: Request,
+    file: UploadFile = File(...),
+    _rl: None = Depends(rate_limit(10, 60.0, "upload_pdf")),
+    _user_id: str = Depends(require_edit_access),
+):
+    content = await _read_capped(file)
+    _require_magic(content, (".pdf",), file.filename or "")
     return parse_pdf(content)
 
 
 @router.post("/upload-image")
-async def upload_image(file: UploadFile = File(...), _user_id: str = Depends(get_current_user)):
-    content = await file.read()
+async def upload_image(
+    request: Request,
+    file: UploadFile = File(...),
+    _rl: None = Depends(rate_limit(5, 60.0, "upload_image")),
+    _user_id: str = Depends(require_edit_access),
+):
+    content = await _read_capped(file)
+    _require_magic(content, (".png", ".jpg", ".jpeg", ".webp"), file.filename or "")
     return parse_image(content)
 
 
 @router.post("/lab-results/bulk")
-async def bulk_create_lab_results(data: BulkCreate, user_id: str = Depends(get_current_user)):
+async def bulk_create_lab_results(data: BulkCreate, user_id: str = Depends(require_edit_access)):
     created = 0
     for r in data.results:
         save_lab_result(
@@ -212,11 +362,11 @@ async def bulk_create_lab_results(data: BulkCreate, user_id: str = Depends(get_c
     return {"created": created}
 
 @router.get("/dashboard")
-async def get_dashboard(user_id: str = Depends(get_current_user)):
-    lab_results = get_lab_results(user_id=user_id)
-    treatments = get_treatments(user_id=user_id)
+async def get_dashboard(patient_id: str = Depends(require_patient_access)):
+    lab_results = get_lab_results(user_id=patient_id)
+    treatments = get_treatments(user_id=patient_id)
 
-    milestones = compute_milestones(user_id=user_id)
+    milestones = compute_milestones(user_id=patient_id)
 
     # Latest values
     latest = {}
@@ -244,14 +394,14 @@ async def get_dashboard(user_id: str = Depends(get_current_user)):
 
 
 @router.get("/dashboard/full")
-async def get_dashboard_full(user_id: str = Depends(get_current_user)):
+async def get_dashboard_full(patient_id: str = Depends(require_patient_access)):
     """Aggregate all dashboard data in a single response."""
     with ThreadPoolExecutor(max_workers=6) as executor:
         futures = {
-            "lab_results": executor.submit(get_lab_results, None, user_id),
-            "treatments": executor.submit(get_treatments, user_id),
-            "checkup_records": executor.submit(get_checkup_records, user_id),
-            "next_checkup_reminders": executor.submit(get_checkup_reminders, user_id),
+            "lab_results": executor.submit(get_lab_results, None, patient_id),
+            "treatments": executor.submit(get_treatments, patient_id),
+            "checkup_records": executor.submit(get_checkup_records, patient_id),
+            "next_checkup_reminders": executor.submit(get_checkup_reminders, patient_id),
         }
         lab_results = futures["lab_results"].result()
         treatments = futures["treatments"].result()
@@ -259,7 +409,7 @@ async def get_dashboard_full(user_id: str = Depends(get_current_user)):
         next_checkup_reminders = futures["next_checkup_reminders"].result()
 
     # Milestones
-    milestones = compute_milestones(user_id=user_id)
+    milestones = compute_milestones(user_id=patient_id)
 
     # Latest values
     latest = {}
@@ -314,15 +464,15 @@ async def get_dashboard_full(user_id: str = Depends(get_current_user)):
 
 
 @router.get("/milestones", response_model=List[dict])
-async def list_milestones(user_id: str = Depends(get_current_user)):
-    return compute_milestones(user_id=user_id)
+async def list_milestones(patient_id: str = Depends(require_patient_access)):
+    return compute_milestones(user_id=patient_id)
 
 
 @router.get("/debug/milestones")
-async def debug_milestones(user_id: str = Depends(get_current_user)):
+async def debug_milestones(patient_id: str = Depends(require_patient_access)):
     """Debug: show computed milestones and BCR-ABL1 results for current user."""
-    milestones = compute_milestones(user_id=user_id)
-    lab_results = get_lab_results(test_type="bcr_abl1", user_id=user_id)
+    milestones = compute_milestones(user_id=patient_id)
+    lab_results = get_lab_results(test_type="bcr_abl1", user_id=patient_id)
     return {
         "milestones": milestones,
         "bcr_abl1_results": [{"id": r["id"], "type": r["test_type"], "value": r["value"], "date": r["test_date"]} for r in lab_results],
@@ -366,12 +516,12 @@ class ApiKeyValidate(BaseModel):
 
 
 @router.get("/checkup-records", response_model=List[CheckupRecordResponse])
-async def list_checkup_records(user_id: str = Depends(get_current_user)):
-    return get_checkup_records(user_id=user_id)
+async def list_checkup_records(patient_id: str = Depends(require_patient_access)):
+    return get_checkup_records(user_id=patient_id)
 
 
 @router.post("/checkup-records", response_model=CheckupRecordResponse)
-async def create_checkup_record(data: CheckupRecordCreate, user_id: str = Depends(get_current_user)):
+async def create_checkup_record(data: CheckupRecordCreate, user_id: str = Depends(require_edit_access)):
     row_id = save_checkup_record(
         checkup_date=data.checkup_date,
         doctor_advice=data.doctor_advice,
@@ -384,7 +534,7 @@ async def create_checkup_record(data: CheckupRecordCreate, user_id: str = Depend
 
 
 @router.put("/checkup-records/{record_id}")
-async def update_checkup(record_id: int, data: CheckupRecordUpdate, user_id: str = Depends(get_current_user)):
+async def update_checkup(record_id: int, data: CheckupRecordUpdate, user_id: str = Depends(require_edit_access)):
     user_records = get_checkup_records(user_id=user_id)
     record_ids = [r["id"] for r in user_records]
     if record_id not in record_ids:
@@ -400,7 +550,7 @@ async def update_checkup(record_id: int, data: CheckupRecordUpdate, user_id: str
 
 
 @router.delete("/checkup-records/{record_id}")
-async def delete_checkup(record_id: int, user_id: str = Depends(get_current_user)):
+async def delete_checkup(record_id: int, user_id: str = Depends(require_edit_access)):
     user_records = get_checkup_records(user_id=user_id)
     record_ids = [r["id"] for r in user_records]
     if record_id not in record_ids:
@@ -429,13 +579,13 @@ class CheckupReminderResponse(BaseModel):
 
 
 @router.get("/checkup-reminders", response_model=list[CheckupReminderResponse])
-async def list_checkup_reminders(user_id: str = Depends(get_current_user)):
-    reminders = get_checkup_reminders(user_id=user_id)
+async def list_checkup_reminders(patient_id: str = Depends(require_patient_access)):
+    reminders = get_checkup_reminders(user_id=patient_id)
     return [CheckupReminderResponse(**r) for r in reminders]
 
 
 @router.post("/checkup-reminders", response_model=CheckupReminderResponse)
-async def create_checkup_reminder(reminder: CheckupReminderCreate, user_id: str = Depends(get_current_user)):
+async def create_checkup_reminder(reminder: CheckupReminderCreate, user_id: str = Depends(require_edit_access)):
     row_id = save_checkup_reminder(reminder.reminder_date, reminder.bring_items, user_id=user_id)
     return CheckupReminderResponse(
         id=row_id,
@@ -446,7 +596,7 @@ async def create_checkup_reminder(reminder: CheckupReminderCreate, user_id: str 
 
 
 @router.put("/checkup-reminders/{reminder_id}")
-async def update_checkup_reminder_endpoint(reminder_id: int, reminder: CheckupReminderUpdate, user_id: str = Depends(get_current_user)):
+async def update_checkup_reminder_endpoint(reminder_id: int, reminder: CheckupReminderUpdate, user_id: str = Depends(require_edit_access)):
     reminders = get_checkup_reminders(user_id=user_id)
     reminder_ids = [r["id"] for r in reminders]
     if reminder_id not in reminder_ids:
@@ -459,7 +609,7 @@ async def update_checkup_reminder_endpoint(reminder_id: int, reminder: CheckupRe
 
 
 @router.delete("/checkup-reminders/{reminder_id}")
-async def delete_checkup_reminder_endpoint(reminder_id: int, user_id: str = Depends(get_current_user)):
+async def delete_checkup_reminder_endpoint(reminder_id: int, user_id: str = Depends(require_edit_access)):
     reminders = get_checkup_reminders(user_id=user_id)
     reminder_ids = [r["id"] for r in reminders]
     if reminder_id not in reminder_ids:
@@ -519,22 +669,37 @@ async def delete_user_setting(key: str, user_id: str = Depends(get_current_user)
 
 
 @router.post("/settings/validate-key")
-async def validate_api_key(data: ApiKeyValidate):
-    """Validate a Gemini API key by making a minimal test call."""
+async def validate_api_key(
+    data: ApiKeyValidate,
+    request: Request,
+    _rl: None = Depends(rate_limit(10, 60.0, "validate_key")),
+    user_id: str = Depends(get_current_user),
+):
+    """Validate a Gemini API key by making a minimal test call.
+
+    Requires authentication and is rate-limited. Returns only validity;
+    details are logged server-side so provider error text is never exposed.
+    """
+    if not data.value or not data.value.strip():
+        return {"valid": False}
     try:
         from google import genai
-        client = genai.Client(api_key=data.value)
+        client = genai.Client(api_key=data.value.strip())
         client.models.generate_content(
             model="gemma-4-31b-it",
             contents="hi"
         )
         return {"valid": True}
-    except Exception as e:
-        return {"valid": False, "error": str(e)}
+    except Exception:
+        import logging
+        logging.getLogger(__name__).info(
+            "Gemini key validation failed for user %s", user_id, exc_info=True
+        )
+        return {"valid": False}
 
 
 @router.delete("/reset")
-async def reset_dashboard(user_id: str = Depends(get_current_user)):
+async def reset_dashboard(user_id: str = Depends(require_patient_role)):
     """Delete all lab results, treatments, milestones, settings, checkup records, and sessions for current user."""
     delete_all_lab_data(user_id=user_id)
     return {"message": "All data deleted"}

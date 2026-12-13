@@ -6,13 +6,29 @@ interface User {
   email: string;
   name: string;
   picture_url: string;
+  role?: string;
+  intent?: string;
+}
+
+export interface Grant {
+  patient_id: string;
+  name: string | null;
+  picture_url: string | null;
+  role: 'viewer' | 'editor';
 }
 
 interface AuthState {
   user: User | null;
   token: string | null;
   isAuthenticated: boolean;
-  login: () => void;
+  role: string | null;
+  intent: string | null;
+  grants: Grant[];
+  grantsLoaded: boolean;
+  activePatientId: string | null;
+  setActivePatientId: (id: string | null) => void;
+  refreshGrants: () => Promise<Grant[]>;
+  login: (intent?: 'patient' | 'support') => void;
   logout: () => void;
   setToken: (token: string) => void;
 }
@@ -22,12 +38,19 @@ const AuthContext = createContext<AuthState | undefined>(undefined);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(localStorage.getItem('token'));
+  const [grants, setGrants] = useState<Grant[]>([]);
+  const [grantsLoaded, setGrantsLoaded] = useState(false);
+  const [activePatientId, setActivePatientIdState] = useState<string | null>(null);
 
+  // Bootstrap session on mount: try cookie auth even when no localStorage
+  // token exists (HttpOnly cookie survives browser restarts; legacy token path
+  // is still supported during the transition window).
   useEffect(() => {
     if (token) {
       apiClient.setToken(token);
-      fetchUser();
     }
+    fetchUser();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
   const fetchUser = async () => {
@@ -35,23 +58,68 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const response = await apiClient.get('/auth/me');
       if (response.ok) {
         const userData = await response.json();
+        // Load caregiver grants before setting user so the default-patient
+        // effect never runs with grants=[] (stale-patient race).
+        await refreshGrants();
         setUser(userData);
-      } else {
+      } else if (response.status === 401) {
         logout();
+      } else {
+        // Transient server/network failure: keep the session, surface the error
+        console.error('Failed to fetch user profile (status', response.status, ')');
       }
     } catch (error) {
-      logout();
+      // Transient network failure: do not wipe the session
+      console.error('Failed to fetch user profile:', error);
     }
   };
 
-  const login = () => {
-    window.location.href = `${apiClient.getBaseUrl()}/auth/google`;
+  const refreshGrants = async (): Promise<Grant[]> => {
+    try {
+      const g = await apiClient.getAccessPatients();
+      setGrants(Array.isArray(g) ? g : []);
+      return Array.isArray(g) ? g : [];
+    } catch {
+      setGrants([]);
+      return [];
+    } finally {
+      setGrantsLoaded(true);
+    }
+  };
+
+  const setActivePatientId = (id: string | null) => {
+    setActivePatientIdState(id);
+    apiClient.setActivePatient(id);
+  };
+
+  // Default the effective patient once user + grants are known:
+  // - patient login: always their own data (they must never see another
+  //   patient's records, even if the same email holds caregiver grants);
+  // - supporter login: the first granted patient (or self while the
+  //   waiting screen is up).
+  useEffect(() => {
+    if (!user || !grantsLoaded || activePatientId !== null) return;
+    if (user.intent !== 'support') {
+      setActivePatientId(user.user_id);
+      return;
+    }
+    const pick = grants.length >= 1 ? grants[0].patient_id : user.user_id;
+    setActivePatientId(pick);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, grants, grantsLoaded, activePatientId]);
+
+  const login = (intent: 'patient' | 'support' = 'patient') => {
+    window.location.href = `${apiClient.getBaseUrl()}/auth/google?intent=${intent}`;
   };
 
   const logout = () => {
     localStorage.removeItem('token');
     setToken(null);
     setUser(null);
+    setGrants([]);
+    setGrantsLoaded(false);
+    setActivePatientId(null);
+    apiClient.setActivePatient(null);
   };
 
   const handleSetToken = (newToken: string) => {
@@ -64,6 +132,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user,
       token,
       isAuthenticated: !!user,
+      role: user?.role ?? null,
+      intent: user?.intent ?? null,
+      grants,
+      grantsLoaded,
+      activePatientId,
+      setActivePatientId,
+      refreshGrants,
       login,
       logout,
       setToken: handleSetToken

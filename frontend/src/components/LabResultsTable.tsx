@@ -3,6 +3,7 @@ import { Box, Typography, Card, CardContent, IconButton, Tooltip, Dialog, Dialog
 import EditIcon from '@mui/icons-material/Edit';
 import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
 import { apiClient } from '../api';
+import { useCanEdit } from '../hooks/useCanEdit';
 import { formatDate } from '../utils/formatDate';
 
 interface LabResult {
@@ -27,6 +28,7 @@ const TEST_TYPE_LABELS: Record<string, string> = {
 };
 
 export const LabResultsTable = ({ refreshKey = 0, onRefresh }: Props) => {
+  const readOnly = !useCanEdit();
   const [results, setResults] = useState<LabResult[]>([]);
   const [editOpen, setEditOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -158,13 +160,13 @@ export const LabResultsTable = ({ refreshKey = 0, onRefresh }: Props) => {
                       {r.notes || '—'}
                     </Box>
                     <Box component="td" sx={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                      <Tooltip title="Edit">
-                        <IconButton size="small" onClick={() => handleEdit(r)}>
+                      <Tooltip title={readOnly ? "Read-only — you can't edit these records" : 'Edit'}>
+                        <IconButton size="small" onClick={() => handleEdit(r)} disabled={readOnly}>
                           <EditIcon sx={{ fontSize: 16 }} />
                         </IconButton>
                       </Tooltip>
-                      <Tooltip title="Delete">
-                        <IconButton size="small" color="error" onClick={() => { setSelected(r); setDeleteOpen(true); }}>
+                      <Tooltip title={readOnly ? "Read-only — you can't edit these records" : 'Delete'}>
+                        <IconButton size="small" color="error" onClick={() => { setSelected(r); setDeleteOpen(true); }} disabled={readOnly}>
                           <DeleteOutlineIcon sx={{ fontSize: 16 }} />
                         </IconButton>
                       </Tooltip>

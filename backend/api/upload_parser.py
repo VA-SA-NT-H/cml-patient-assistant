@@ -9,17 +9,24 @@ from PyPDF2 import PdfReader
 logger = logging.getLogger(__name__)
 
 
-def parse_csv(file_content: str) -> list[dict]:
+def parse_csv(file_content: str, max_rows: int = 1000) -> list[dict]:
     """Parse a CSV file and return preview rows with validation."""
     results = []
     reader = csv.DictReader(io.StringIO(file_content))
 
     for i, row in enumerate(reader):
-        test_type = row.get("test_type", "").strip().lower()
-        value = row.get("value", "").strip()
-        unit = row.get("unit", "").strip()
-        test_date = row.get("date", "").strip()
-        notes = row.get("notes", "").strip()
+        if i >= max_rows:
+            results.append({
+                "test_type": "other", "value": "", "unit": "", "test_date": "",
+                "notes": f"CSV truncated: only the first {max_rows} rows were processed",
+                "valid": False, "error": f"Too many rows (limit {max_rows})",
+            })
+            break
+        test_type = (row.get("test_type") or "").strip().lower()
+        value = (row.get("value") or "").strip()
+        unit = (row.get("unit") or "").strip()
+        test_date = (row.get("date") or "").strip()
+        notes = (row.get("notes") or "").strip()
 
         valid = True
         error = None
@@ -66,7 +73,9 @@ def parse_pdf(file_content: bytes) -> list[dict]:
         })
         return results
 
-    text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    pages = reader.pages[:50]  # cap pages to avoid decompression/parse DoS
+    text = "\n".join(page.extract_text() or "" for page in pages)
+    text = text[:200_000]  # cap extracted text length
 
     patterns = {
         "bcr_abl1": r"BCR[-\s]*ABL1?\s*[:\s]*(\d+\.?\d*)\s*%?",
@@ -128,6 +137,7 @@ def parse_image(file_content: bytes) -> list[dict]:
 
     try:
         from PIL import Image
+        Image.MAX_IMAGE_PIXELS = 50_000_000  # ~50 MP decompression-bomb cap
         image = Image.open(io.BytesIO(file_content))
         # Ensure image is valid
         image.verify()

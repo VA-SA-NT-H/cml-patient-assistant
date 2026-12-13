@@ -1,0 +1,40 @@
+# Build context hygiene: keep secrets, caches, local data, and junk out of
+# the image (Docker does NOT respect .gitignore).
+.venv/
+venv/
+env/
+ENV/
+
+# Secrets / local config
+.env
+.env.*
+*.pem
+*.key
+
+# Python caches
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Tests are not needed at runtime
+tests/
+
+# Local runtime data / legacy SQLite leftovers (PostgreSQL is the datastore)
+data/
+*.db
+*.sqlite3
+
+# OS / editor / tooling junk
+nul
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+
+# Not needed inside the image
+README.md
+Dockerfile
+.dockerignore

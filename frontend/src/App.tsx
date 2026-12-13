@@ -10,6 +10,10 @@ import { ChatMessage } from './components/ChatMessage';
 import { ChatInput } from './components/ChatInput';
 import { Dashboard } from './pages/Dashboard';
 import { Settings } from './pages/Settings';
+import { Sharing } from './pages/Sharing';
+import { IncomingInviteBanner } from './components/IncomingInviteBanner';
+import { WaitingForInvite } from './components/WaitingForInvite';
+import { ReadOnlyBanner } from './components/ReadOnlyBanner';
 import { ApiKeySetup } from './components/ApiKeySetup';
 import { useAuth } from './context/AuthContext';
 import { apiClient } from './api';
@@ -87,7 +91,11 @@ function App() {
   const location = useLocation();
   const isDashboard = location.pathname === '/dashboard';
   const isSettings = location.pathname === '/settings';
-  const { token } = useAuth();
+  const isSharing = location.pathname === '/sharing';
+  const { token, intent, grants, grantsLoaded, activePatientId } = useAuth();
+  // Supporter accounts with no active grants land on the waiting screen
+  // instead of an empty patient dashboard.
+  const showWaiting = intent === 'support' && grantsLoaded && grants.length === 0;
 
   const [sessions, setSessions] = useState<Session[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
@@ -195,6 +203,12 @@ function App() {
     let sessionId = currentSessionId;
     if (!sessionId) {
       sessionId = await handleNewChat();
+      if (!sessionId) {
+        // Could not create a session (backend down / auth failure):
+        // do not send a message with a null session.
+        console.error('Cannot send message: no active session');
+        return;
+      }
     }
 
     const userMessage: Message = { role: 'user', content };
@@ -202,7 +216,8 @@ function App() {
     setIsLoading(true);
 
     try {
-      const ws = new WebSocket(apiClient.getWsUrl());
+      const wsUrl = await apiClient.getWsUrl();
+      const ws = new WebSocket(wsUrl);
 
       ws.onopen = () => {
         ws.send(JSON.stringify({
@@ -347,8 +362,10 @@ function App() {
         onRenameSession={handleRenameSession}
         onNavigateDashboard={() => navigate('/dashboard')}
         onNavigateSettings={() => navigate('/settings')}
+        onNavigateSharing={() => navigate('/sharing')}
         isDashboard={isDashboard}
         isSettings={isSettings}
+        isSharing={isSharing}
         open={sidebarOpen}
         onToggle={() => setSidebarOpen(prev => !prev)}
       />
@@ -375,8 +392,16 @@ function App() {
       )}
 
       <Box sx={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-        {isDashboard ? (
-          <Dashboard refreshKey={dashboardRefreshKey} />
+        {!showWaiting && !isSharing && <IncomingInviteBanner />}
+        <ReadOnlyBanner />
+        {showWaiting ? (
+          <WaitingForInvite />
+        ) : isDashboard ? (
+          // Keyed by patient so a caregiver switching patients remounts the
+          // whole dashboard subtree and re-fetches the correct patient's data.
+          <Dashboard key={activePatientId ?? 'none'} refreshKey={dashboardRefreshKey} />
+        ) : isSharing ? (
+          <Sharing />
         ) : isSettings ? (
           <Settings />
         ) : (

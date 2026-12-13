@@ -10,6 +10,9 @@ import ScienceIcon from '@mui/icons-material/Science';
 import MedicalServicesIcon from '@mui/icons-material/MedicalServices';
 import { LabResultsChart } from '../components/LabResultsChart';
 import { CBCResults } from '../components/CBCResults';
+import { useCanEdit } from '../hooks/useCanEdit';
+import { useReadOnly } from '../hooks/useReadOnly';
+import { apiClient } from '../api';
 import { TreatmentTimeline } from '../components/TreatmentTimeline';
 import { LabSummaryTable } from '../components/LabSummaryTable';
 import { MilestoneCards } from '../components/MilestoneCards';
@@ -21,7 +24,6 @@ import { FileUploadDialog } from '../components/FileUploadDialog';
 import { CheckupRecords } from '../components/CheckupRecords';
 import { NextCheckup } from '../components/NextCheckup';
 import { useTheme } from '../theme/ThemeProvider';
-import { apiClient } from '../api';
 
 interface DashboardData {
   latest_values: Record<string, { value: string; unit: string; test_date: string }>;
@@ -58,6 +60,10 @@ export const Dashboard = ({ refreshKey = 0 }: DashboardProps) => {
   const [confirmText, setConfirmText] = useState('');
   const [resetting, setResetting] = useState(false);
   const { mode } = useTheme();
+  const readOnly = !useCanEdit();
+  // Reset is patient-only: never available while viewing another patient's
+  // data, even for editors.
+  const canReset = !useReadOnly();
 
   const fetchDashboard = useCallback(async () => {
     try {
@@ -182,11 +188,13 @@ export const Dashboard = ({ refreshKey = 0 }: DashboardProps) => {
                 <RefreshIcon sx={{ fontSize: 18 }} />
               </IconButton>
             </Tooltip>
-            <Tooltip title="Delete all records">
+            {/* C10: visible but disabled in read-only mode */}
+            <Tooltip title={canReset ? 'Delete all records' : "Read-only — you can't edit these records"}>
               <IconButton
                 onClick={() => setResetDialogOpen(true)}
                 size="small"
                 color="error"
+                disabled={!canReset}
                 sx={{
                   border: '1px solid',
                   borderColor: 'divider',
@@ -202,34 +210,49 @@ export const Dashboard = ({ refreshKey = 0 }: DashboardProps) => {
           Your treatment snapshot — updated as you log results
         </Typography>
         <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap' }}>
-          <Button
-            variant="contained"
-            size="small"
-            startIcon={<AddIcon sx={{ fontSize: 16 }} />}
-            onClick={() => setEntryOpen(true)}
-            sx={{
-              background: 'linear-gradient(135deg, #E8573A 0%, #C4432B 100%)',
-              boxShadow: '0 2px 8px rgba(232, 87, 58, 0.25)',
-            }}
-          >
-            Add result
-          </Button>
-          <Button
-            variant="outlined"
-            size="small"
-            startIcon={<MedicalServicesIcon sx={{ fontSize: 16 }} />}
-            onClick={() => setTreatmentOpen(true)}
-          >
-            Add treatment
-          </Button>
-          <Button
-            variant="outlined"
-            size="small"
-            startIcon={<UploadFileIcon sx={{ fontSize: 16 }} />}
-            onClick={() => setUploadOpen(true)}
-          >
-            Upload
-          </Button>
+          <Tooltip title={readOnly ? "Read-only — you can't edit these records" : ''}>
+            <span>
+              <Button
+                variant="contained"
+                size="small"
+                startIcon={<AddIcon sx={{ fontSize: 16 }} />}
+                onClick={() => setEntryOpen(true)}
+                disabled={readOnly}
+                sx={{
+                  background: 'linear-gradient(135deg, #E8573A 0%, #C4432B 100%)',
+                  boxShadow: '0 2px 8px rgba(232, 87, 58, 0.25)',
+                }}
+              >
+                Add result
+              </Button>
+            </span>
+          </Tooltip>
+          <Tooltip title={readOnly ? "Read-only — you can't edit these records" : ''}>
+            <span>
+              <Button
+                variant="outlined"
+                size="small"
+                startIcon={<MedicalServicesIcon sx={{ fontSize: 16 }} />}
+                onClick={() => setTreatmentOpen(true)}
+                disabled={readOnly}
+              >
+                Add treatment
+              </Button>
+            </span>
+          </Tooltip>
+          <Tooltip title={readOnly ? "Read-only — you can't edit these records" : ''}>
+            <span>
+              <Button
+                variant="outlined"
+                size="small"
+                startIcon={<UploadFileIcon sx={{ fontSize: 16 }} />}
+                onClick={() => setUploadOpen(true)}
+                disabled={readOnly}
+              >
+                Upload
+              </Button>
+            </span>
+          </Tooltip>
         </Box>
       </Box>
 
