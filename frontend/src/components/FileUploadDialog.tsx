@@ -1,5 +1,5 @@
 import { useState, useRef } from 'react';
-import { Dialog, DialogTitle, DialogContent, DialogActions, Button, Box, Typography, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Paper, Chip, CircularProgress } from '@mui/material';
+import { Dialog, DialogTitle, DialogContent, DialogActions, Button, Box, Typography, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Paper, Chip, CircularProgress, Alert } from '@mui/material';
 import { apiClient } from '../api';
 import { formatDate } from '../utils/formatDate';
 
@@ -7,6 +7,7 @@ interface ParsedRow {
   test_type: string;
   value: string;
   unit: string;
+  reference_range?: string | null;
   test_date: string;
   notes: string;
   valid: boolean;
@@ -24,6 +25,7 @@ export const FileUploadDialog = ({ open, onClose, onSaved }: Props) => {
   const [fileName, setFileName] = useState('');
   const [uploading, setUploading] = useState(false);
   const [committing, setCommitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const getUploadEndpoint = (fileName: string): string => {
@@ -37,6 +39,7 @@ export const FileUploadDialog = ({ open, onClose, onSaved }: Props) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setFileName(file.name);
+    setErrorMsg(null);
     setUploading(true);
 
     try {
@@ -46,15 +49,23 @@ export const FileUploadDialog = ({ open, onClose, onSaved }: Props) => {
       const token = localStorage.getItem('token');
       const response = await fetch(apiClient.scopeUrl(endpoint), {
         method: 'POST',
+        credentials: 'include',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
         body: formData,
       });
-      const rows = await response.json();
-      setParsedRows(rows);
+      const body = await response.json();
+      if (!response.ok || !Array.isArray(body)) {
+        setParsedRows([]);
+        setErrorMsg(body?.detail || 'Upload parsing failed');
+        return;
+      }
+      setParsedRows(body);
     } catch (error) {
       console.error('Upload failed:', error);
+      setErrorMsg('Failed to upload file');
     } finally {
       setUploading(false);
+      e.target.value = '';
     }
   };
 
@@ -63,14 +74,21 @@ export const FileUploadDialog = ({ open, onClose, onSaved }: Props) => {
     if (validRows.length === 0) return;
 
     setCommitting(true);
+    setErrorMsg(null);
     try {
-      await apiClient.post('/api/lab-results/bulk', { results: validRows });
+      const response = await apiClient.post('/api/lab-results/bulk', { results: validRows });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        setErrorMsg(body?.detail || 'Failed to save lab results');
+        return;
+      }
       setParsedRows([]);
       setFileName('');
       onSaved();
       onClose();
     } catch (error) {
       console.error('Commit failed:', error);
+      setErrorMsg('Failed to save lab results');
     } finally {
       setCommitting(false);
     }
@@ -79,6 +97,7 @@ export const FileUploadDialog = ({ open, onClose, onSaved }: Props) => {
   const handleClose = () => {
     setParsedRows([]);
     setFileName('');
+    setErrorMsg(null);
     onClose();
   };
 
@@ -95,9 +114,24 @@ export const FileUploadDialog = ({ open, onClose, onSaved }: Props) => {
           {fileName && <Typography variant="body2" sx={{ ml: 2, display: 'inline' }}>{fileName}</Typography>}
         </Box>
 
+        {errorMsg && (
+          <Alert severity="error" sx={{ mb: 2 }}>
+            {errorMsg}
+          </Alert>
+        )}
+
         {parsedRows.length > 0 && (
-          <TableContainer component={Paper} elevation={0} sx={{ border: 1, borderColor: 'divider' }}>
-            <Table size="small">
+          <Box sx={{ mb: 1.5, display: 'flex', gap: 1 }}>
+            <Chip size="small" color="success" label={`${parsedRows.filter(r => r.valid).length} ready to import`} />
+            {parsedRows.some(r => !r.valid) && (
+              <Chip size="small" color="warning" label={`${parsedRows.filter(r => !r.valid).length} skipped`} />
+            )}
+          </Box>
+        )}
+
+        {parsedRows.length > 0 && (
+          <TableContainer component={Paper} elevation={0} sx={{ border: 1, borderColor: 'divider', maxHeight: 380 }}>
+            <Table size="small" stickyHeader>
               <TableHead>
                 <TableRow>
                   <TableCell>Status</TableCell>

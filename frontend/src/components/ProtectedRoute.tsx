@@ -8,13 +8,12 @@ interface Props {
 }
 
 export const ProtectedRoute = ({ children }: Props) => {
-  const { isAuthenticated, token } = useAuth();
+  const { isAuthenticated, authChecked } = useAuth();
 
-  if (!token) {
-    return <Navigate to="/login" replace />;
-  }
-
-  if (!isAuthenticated) {
+  // Gate on the settled bootstrap probe, not the legacy localStorage
+  // token: cookie-only OAuth logins never set it, so gating on `token`
+  // bounces authenticated users straight back to /login.
+  if (!authChecked) {
     return (
       <Box
         sx={{
@@ -27,6 +26,10 @@ export const ProtectedRoute = ({ children }: Props) => {
         <CircularProgress />
       </Box>
     );
+  }
+
+  if (!isAuthenticated) {
+    return <Navigate to="/login" replace />;
   }
 
   return <>{children}</>;

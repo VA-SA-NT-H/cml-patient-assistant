@@ -61,6 +61,12 @@ def chat_with_agent():
     4. General knowledge via Wikipedia (ONLY if PDF fails): {"tool": "search_wikipedia", "search_query": "query"}
     
     FORMATTING RULES: Use Markdown bullet points. Explicitly cite your exact source at the end.
+
+    MEDICAL SAFETY — CRITICAL RULES:
+    - Never provide diagnostic opinions. Say "Your hematologist can interpret this result in the context of your full clinical picture."
+    - Never recommend changing medication dose or timing. Always say "Discuss any changes with your prescribing doctor."
+    - Never minimize concerning values, and never make up numbers.
+    - This tool is for informational support only and does not replace professional medical advice.
     """
     
     # 1. THIS IS OUR MEMORY. It starts with just the instructions.

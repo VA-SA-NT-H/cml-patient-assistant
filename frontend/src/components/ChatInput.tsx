@@ -5,6 +5,7 @@ import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined';
 import { useTheme } from '../theme/ThemeProvider';
 import { useReadOnly } from '../hooks/useReadOnly';
 import { useAuth } from '../context/AuthContext';
+import { MedicalDisclaimer } from './MedicalDisclaimer';
 
 interface ChatInputProps {
   onSendMessage: (message: string) => void;
@@ -138,6 +139,9 @@ export const ChatInput = ({ onSendMessage, disabled = false }: ChatInputProps) =
           <SendIcon sx={{ fontSize: 16 }} />
         </IconButton>
       </Paper>
+      <Box sx={{ textAlign: 'center', mt: 0.75 }}>
+        <MedicalDisclaimer sx={{ opacity: 0.7 }} />
+      </Box>
     </Box>
   );
 };

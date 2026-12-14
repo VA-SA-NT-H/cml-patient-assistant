@@ -12,6 +12,15 @@ interface Props {
   warnings: Warning[];
 }
 
+/** Backend severities (critical/high/medium) -> MUI Alert severities. */
+const SEVERITY_MAP: Record<string, 'error' | 'warning' | 'info'> = {
+  critical: 'error',
+  high: 'warning',
+  medium: 'info',
+  error: 'error',
+  warning: 'warning',
+};
+
 export const WarningBanner = ({ warnings }: Props) => {
   const [dismissed, setDismissed] = useState<Set<string>>(new Set());
 
@@ -24,14 +33,14 @@ export const WarningBanner = ({ warnings }: Props) => {
       {visible.map(w => (
         <Alert
           key={w.condition}
-          severity={w.severity as 'error' | 'warning' | 'info'}
+          severity={SEVERITY_MAP[w.severity] ?? 'info'}
           sx={{
             mb: 1,
             border: '1px solid',
             borderColor:
-              w.severity === 'error'
+              SEVERITY_MAP[w.severity] === 'error'
                 ? 'rgba(211, 47, 47, 0.2)'
-                : w.severity === 'warning'
+                : SEVERITY_MAP[w.severity] === 'warning'
                 ? 'rgba(233, 162, 59, 0.2)'
                 : 'rgba(42, 157, 143, 0.2)',
           }}

@@ -36,7 +36,7 @@ The dashboard visualizes BCR-ABL1 trends, CBC panels, treatment history, and mil
 | Capability | Details |
 |:---|:---|
 | **TKI knowledge** | Side effects, red flags, and drug interactions for 6 major TKIs |
-| **RAG search** | Vector search over CML medical guidelines (ChromaDB) |
+| **RAG search** | Vector search over CML medical guidelines (Gemini embeddings in PostgreSQL/pgvector) |
 | **Lab-aware** | Retrieves your actual lab results, treatments, and milestones to answer questions |
 | **Streaming** | Real-time token-by-token responses via WebSocket |
 | **Per-user API keys** | Each user provides their own Gemini key (encrypted at rest) |
@@ -59,8 +59,8 @@ The dashboard visualizes BCR-ABL1 trends, CBC panels, treatment history, and mil
 |:---|:---|
 | **Google OAuth** | Secure authentication via Google Sign-In |
 | **Data isolation** | Complete user-level separation across all tables |
-| **Encryption** | Fernet symmetric encryption for lab values and API keys at rest |
-| **JWT tokens** | 24-hour expiry for API and WebSocket authentication |
+| **Encryption** | Fernet encryption at rest for lab values, chat messages, notes, and API keys |
+| **Auth tokens** | 24-hour JWT in an HttpOnly cookie (revocable at logout); short-lived WebSocket tickets |
 
 ## Getting started
 
@@ -83,6 +83,7 @@ cd backend
 python -m venv venv
 source venv/bin/activate  # Windows: venv\Scripts\activate
 pip install -r requirements.txt
+pip install -r requirements-dev.txt   # test-only (pytest, httpx)
 
 # Frontend
 cd ../frontend
@@ -127,6 +128,10 @@ cd backend
 python -m pytest tests/ -v
 ```
 
+Tests never touch the `DATABASE_URL` in `.env` (see `tests/conftest.py`): the
+database-backed suites skip unless `TEST_DATABASE_URL` points at a disposable
+Postgres, e.g. `TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/cml_test`.
+
 ## Architecture
 
 ```
@@ -135,7 +140,7 @@ python -m pytest tests/ -v
 │  React 19 · TypeScript · Vite · MUI · MUI X Charts           │
 ├──────────────────────────────────────────────────────────────┤
 │  Railway (Backend)                                           │
-│  FastAPI · WebSocket · ChromaDB · RapidOCR                   │
+│  FastAPI · WebSocket · Gemini · PyPDF2/Pillow OCR            │
 ├──────────────────────────────────────────────────────────────┤
 │  Supabase (Database)                                         │
 │  PostgreSQL · Fernet encryption · Per-user data isolation    │
@@ -159,13 +164,14 @@ cml-patient-assistant/
 │   │   └── tools/
 │   │       ├── tki_info.py      # TKI side effects (6 drugs)
 │   │       ├── food_rules.py    # Dietary interactions (6 drugs)
-│   │       ├── rag_search.py    # ChromaDB PDF ingestion + search
+│   │       ├── rag_search.py    # PostgreSQL/pgvector PDF ingestion + search
 │   │       └── wiki_search.py   # Wikipedia fallback
 │   ├── tests/
 │   ├── auth.py                  # JWT creation/verification
 │   ├── database.py              # PostgreSQL operations
 │   ├── encryption.py            # Fernet encryption
 │   ├── lab_warnings.py          # Clinical warning generation
+│   ├── lab_values.py            # Shared lab parsing + unit canonicalization
 │   └── cml_guide.pdf            # Medical guidelines for RAG
 ├── frontend/
 │   ├── src/
@@ -184,14 +190,10 @@ cml-patient-assistant/
 │   │       ├── WarningBanner.tsx
 │   │       └── ...              # 15+ components
 │   └── vercel.json
-├── docs/
-│   └── DEPLOYMENT.md            # Full deployment guide
 └── .env.example
 ```
 
 ## Deployment
-
-See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the full guide.
 
 **Quick summary:**
 
@@ -207,7 +209,7 @@ See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the full guide.
 | Method | Endpoint | Description |
 |:---|:---|:---|
 | `GET` | `/auth/google` | Redirect to Google OAuth |
-| `GET` | `/auth/google/callback` | OAuth callback, issues JWT |
+| `GET` | `/auth/google/callback` | OAuth callback, sets HttpOnly auth cookie |
 | `GET` | `/auth/me` | Current user profile |
 | `GET` | `/api/sessions` | List chat sessions |
 | `POST` | `/api/sessions` | Create session |
@@ -225,13 +227,14 @@ See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the full guide.
 | `POST` | `/api/upload-csv` | Parse CSV lab report |
 | `POST` | `/api/upload-pdf` | Parse PDF lab report |
 | `POST` | `/api/upload-image` | Parse image lab report (OCR) |
-| `DELETE` | `/api/reset` | Delete all user data |
+| `DELETE` | `/api/reset` | Dashboard reset: wipe records + revoke grants (account survives) |
+| `DELETE` | `/api/account` | Full account erasure: all data, grants, and the user row |
 
-After starting the backend, visit `/docs` for the auto-generated Swagger UI.
+After starting the backend, visit `/docs` for the auto-generated Swagger UI (disabled in production).
 
 ### WebSocket
 
-Connect to `ws://localhost:8000/ws/chat?token=<jwt>`.
+Fetch a short-lived ticket from `POST /auth/ws-ticket`, then connect to `ws://localhost:8000/ws/chat?ticket=<ticket>`.
 
 ```
 Client → Server:

@@ -1,6 +1,9 @@
 from cryptography.fernet import Fernet
+import logging
 import os
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 load_dotenv()
 
@@ -36,3 +39,34 @@ def encrypt_value(plaintext: str) -> str:
 def decrypt_value(ciphertext: str) -> str:
     """Decrypt a Fernet-encrypted string value."""
     return fernet.decrypt(ciphertext.encode()).decode()
+
+
+def is_encrypted_value(value) -> bool:
+    """True if value looks like a Fernet token (version byte 0x80 -> 'gAAAA...')."""
+    return isinstance(value, str) and value.startswith("gAAAA")
+
+
+def encrypt_optional(value):
+    """Encrypt a nullable free-text field; None stays None."""
+    if value is None:
+        return None
+    return encrypt_value(value)
+
+
+def decrypt_maybe(value):
+    """Dual-read decrypt: Fernet tokens decrypt, legacy plaintext passes through.
+
+    None/empty values return unchanged. Tokens that fail to decrypt
+    (e.g. after a key change) also return unchanged rather than raising,
+    so reads never crash during the encryption migration window.
+    """
+    if not value or not is_encrypted_value(value):
+        return value
+    try:
+        return decrypt_value(value)
+    except Exception:
+        logger.warning(
+            "decrypt_maybe: token failed to decrypt (returning raw value); "
+            "check ENCRYPTION_KEY rotation"
+        )
+        return value

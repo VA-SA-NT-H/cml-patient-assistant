@@ -1,5 +1,6 @@
 import os
 import logging
+import uuid
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 
@@ -35,6 +36,27 @@ def _environment() -> str:
     return os.getenv("ENVIRONMENT", os.getenv("ENV", "development")).strip().lower()
 
 
+_PRODUCTION_ENVS = {"production", "prod", "staging"}
+
+
+def is_production_environment() -> bool:
+    """True for production-like env names.
+
+    Hardening must not fail open on a typo/variant ('prod', 'staging'):
+    anything production-like gets production treatment (fail-fast secrets,
+    secure cookies, docs off, env-only CORS).
+    """
+    return _environment() in _PRODUCTION_ENVS
+
+
+def cookie_secure() -> bool:
+    """Secure cookie flag: explicit COOKIE_SECURE wins; default follows env."""
+    explicit = os.getenv("COOKIE_SECURE")
+    if explicit is not None:
+        return explicit.strip().lower() == "true"
+    return is_production_environment()
+
+
 def _validate_jwt_secret(secret: str) -> None:
     """Reject obviously-unconfigured secrets; warn on weak ones.
 
@@ -51,7 +73,7 @@ def _validate_jwt_secret(secret: str) -> None:
         or lowered.startswith("your_")
         or "replace_me" in lowered
     )
-    production = _environment() == "production"
+    production = is_production_environment()
 
     if is_placeholder:
         message = (
@@ -99,6 +121,7 @@ def create_jwt_token(user_id: str, email: str, name: str = None) -> str:
         "sub": user_id,
         "email": email,
         "name": name,
+        "jti": uuid.uuid4().hex,
         "exp": datetime.utcnow() + timedelta(hours=JWT_EXPIRATION_HOURS)
     }
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
@@ -110,6 +133,29 @@ def verify_jwt_token(token: str) -> dict:
         return payload
     except JWTError:
         return None
+
+
+def _require_live_session(payload: dict) -> None:
+    """Fail closed unless the token is unrevoked and its user still exists.
+
+    Legacy tokens without a jti cannot be revoked individually; they are
+    accepted until expiry (24h transition), but the user-existence check
+    still applies. DB errors also fail closed (401) rather than letting a
+    possibly-deleted/revoked session through during an outage.
+    """
+    try:
+        from database import get_user_by_id, is_token_revoked
+
+        jti = payload.get("jti")
+        if jti and is_token_revoked(jti):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token revoked")
+        if get_user_by_id(payload.get("sub")) is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token")
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("live-session check failed")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token")
 
 
 def _extract_token(request: Request,
@@ -155,6 +201,7 @@ async def get_current_user(
             detail="Invalid token payload"
         )
 
+    _require_live_session(payload)
     return user_id
 
 
@@ -171,4 +218,5 @@ async def get_current_user_info(
             detail="Invalid or expired token",
             headers={"WWW-Authenticate": "Bearer"}
         )
+    _require_live_session(payload)
     return {"user_id": payload["sub"], "email": (payload.get("email") or "").strip().lower()}

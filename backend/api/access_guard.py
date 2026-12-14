@@ -17,10 +17,10 @@ def resolve_effective_patient(user_id: str, email: str,
     if requested_patient_id:
         if requested_patient_id == user_id:
             return user_id
-        if not get_active_grant(requested_patient_id, email):
+        if not get_active_grant(requested_patient_id, email, user_id=user_id):
             raise HTTPException(status_code=403, detail="No access to this patient")
         return requested_patient_id
-    grants = get_active_grants_for_caregiver(email)
+    grants = get_active_grants_for_caregiver(email, user_id=user_id)
     if len(grants) == 1:
         return grants[0]["patient_id"]
     return user_id
@@ -37,7 +37,7 @@ async def require_patient_access(
     """
     effective = resolve_effective_patient(info["user_id"], info["email"], patient_id)
     if effective != info["user_id"]:
-        grant = get_active_grant(effective, info["email"])
+        grant = get_active_grant(effective, info["email"], user_id=info["user_id"])
         if not grant:
             raise HTTPException(status_code=403, detail="Access revoked")
         touch_grant(grant["id"], "last_viewed_at")
@@ -71,7 +71,7 @@ async def require_edit_access(
     target = patient_id or info["user_id"]
     if target == info["user_id"]:
         return await require_patient_role(info=info)
-    grant = get_active_grant(target, info["email"])
+    grant = get_active_grant(target, info["email"], user_id=info["user_id"])
     if not grant:
         raise HTTPException(status_code=403, detail="No access to this patient")
     if grant.get("role") != "editor":

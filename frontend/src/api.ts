@@ -44,7 +44,13 @@ class ApiClient {
     if (response.status === 401) {
       localStorage.removeItem('token');
       this.token = null;
-      window.location.href = '/login';
+      // Don't redirect for the /auth/me bootstrap probe (401 = logged out,
+      // handled by AuthContext) or when already on /login — a full-page
+      // reload to the same URL loops mount -> /auth/me -> 401 -> reload.
+      const isAuthProbe = path.startsWith('/auth/me');
+      if (!isAuthProbe && window.location.pathname !== '/login') {
+        window.location.href = '/login';
+      }
       throw new Error('Unauthorized');
     }
 

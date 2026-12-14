@@ -21,6 +21,7 @@ import {
   DialogActions,
   MenuItem,
 } from '@mui/material';
+import { MedicalDisclaimer } from '../components/MedicalDisclaimer';
 import DeleteIcon from '@mui/icons-material/Delete';
 import ShareIcon from '@mui/icons-material/Share';
 import GroupIcon from '@mui/icons-material/Group';
@@ -386,6 +387,10 @@ export function Sharing() {
           </>
         )}
       </Paper>
+
+      <Box sx={{ mt: 3 }}>
+        <MedicalDisclaimer sx={{ opacity: 0.6 }} />
+      </Box>
 
       {/* B7: revoke confirmation — no more one-click access deletion */}
       <Dialog

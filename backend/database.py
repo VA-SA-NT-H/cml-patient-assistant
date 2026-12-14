@@ -1,13 +1,14 @@
 import os
 import psycopg2
 import psycopg2.extras
-from datetime import datetime
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 
 # Load .env before capturing DATABASE_URL at import time
 load_dotenv()
 
-from encryption import encrypt_value, decrypt_value
+from encryption import encrypt_value, decrypt_value, encrypt_optional, decrypt_maybe, is_encrypted_value
+from lab_values import canonicalize_lab_value
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
@@ -221,8 +222,11 @@ def get_incoming_invites(email: str) -> list:
     return rows
 
 
-def accept_invite(invite_id: int, email: str) -> dict:
+def accept_invite(invite_id: int, email: str, caregiver_user_id: str = None) -> dict:
     """Accept a pending invite. Email must match the invitee.
+
+    Binds caregiver_user_id (explicit arg, else resolved from the email's
+    user row) so recycled email addresses cannot inherit accepted grants.
 
     Raises ValueError when the invite is missing, not pending, or belongs
     to a different email.
@@ -231,16 +235,17 @@ def accept_invite(invite_id: int, email: str) -> dict:
     row = get_grant(invite_id)
     if not row or row["status"] != "pending" or row["caregiver_email"] != email:
         raise ValueError("Invite not found")
+    caregiver = get_user_by_email(email)
+    bound_user_id = caregiver_user_id or (caregiver["user_id"] if caregiver else None)
     conn = get_db_connection()
     cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     cursor.execute(
-        "UPDATE access_grants SET status = 'accepted', updated_at = NOW() WHERE id = %s RETURNING *",
-        (invite_id,),
+        "UPDATE access_grants SET status = 'accepted', caregiver_user_id = %s, updated_at = NOW() WHERE id = %s RETURNING *",
+        (bound_user_id, invite_id),
     )
     updated = dict(cursor.fetchone())
     conn.commit()
     conn.close()
-    caregiver = get_user_by_email(email)
     if caregiver:
         recompute_user_role(caregiver["user_id"])
     return updated
@@ -261,15 +266,29 @@ def decline_invite(invite_id: int, email: str) -> bool:
     return deleted > 0
 
 
-def get_active_grants_for_caregiver(email: str) -> list:
-    """All accepted grants where this email is the caregiver."""
+def get_active_grants_for_caregiver(email: str, user_id: str = None) -> list:
+    """All accepted grants for this caregiver.
+
+    With user_id: grants bound to that user, plus legacy unbound grants
+    (caregiver_user_id IS NULL) matching the email — recycled-email accounts
+    cannot claim grants bound to someone else.
+    """
     email = email.strip().lower()
     conn = get_db_connection()
     cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-    cursor.execute(
-        "SELECT * FROM access_grants WHERE caregiver_email = %s AND status = 'accepted' ORDER BY created_at",
-        (email,),
-    )
+    if user_id:
+        cursor.execute(
+            """SELECT * FROM access_grants
+               WHERE status = 'accepted'
+                 AND (caregiver_user_id = %s OR (caregiver_user_id IS NULL AND caregiver_email = %s))
+               ORDER BY created_at""",
+            (user_id, email),
+        )
+    else:
+        cursor.execute(
+            "SELECT * FROM access_grants WHERE caregiver_email = %s AND status = 'accepted' ORDER BY created_at",
+            (email,),
+        )
     rows = [dict(r) for r in cursor.fetchall()]
     conn.close()
     return rows
@@ -288,18 +307,32 @@ def get_active_grants_for_patient(patient_id: str) -> list:
     return rows
 
 
-def get_active_grant(patient_id: str, email: str) -> dict:
-    """Accepted grant for a patient/caregiver pair, or None."""
+def get_active_grant(patient_id: str, email: str, user_id: str = None) -> dict:
+    """Accepted grant for a patient/caregiver pair, or None.
+
+    With user_id: bound grants match on user_id; legacy unbound grants
+    (caregiver_user_id IS NULL) still match on email during transition.
+    """
     email = email.strip().lower()
     conn = get_db_connection()
     cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-    cursor.execute(
-        """
-        SELECT * FROM access_grants
-        WHERE patient_id = %s AND caregiver_email = %s AND status = 'accepted'
-        """,
-        (patient_id, email),
-    )
+    if user_id:
+        cursor.execute(
+            """
+            SELECT * FROM access_grants
+            WHERE patient_id = %s AND status = 'accepted'
+              AND (caregiver_user_id = %s OR (caregiver_user_id IS NULL AND caregiver_email = %s))
+            """,
+            (patient_id, user_id, email),
+        )
+    else:
+        cursor.execute(
+            """
+            SELECT * FROM access_grants
+            WHERE patient_id = %s AND caregiver_email = %s AND status = 'accepted'
+            """,
+            (patient_id, email),
+        )
     row = cursor.fetchone()
     conn.close()
     return dict(row) if row else None
@@ -317,6 +350,36 @@ def touch_grant(grant_id: int, field: str) -> None:
     )
     conn.commit()
     conn.close()
+
+
+def revoke_token(jti: str, expires_at) -> None:
+    """Revoke a JWT by its jti until its natural expiry (idempotent)."""
+    if not jti:
+        return
+    if expires_at is None:
+        expires_at = datetime.now(timezone.utc)
+    elif isinstance(expires_at, (int, float)):
+        expires_at = datetime.fromtimestamp(expires_at, tz=timezone.utc)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "INSERT INTO revoked_tokens (jti, expires_at) VALUES (%s, %s) ON CONFLICT (jti) DO NOTHING",
+        (jti, expires_at),
+    )
+    conn.commit()
+    conn.close()
+
+
+def is_token_revoked(jti: str) -> bool:
+    """True if this jti was revoked and has not yet reached natural expiry."""
+    if not jti:
+        return False
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1 FROM revoked_tokens WHERE jti = %s AND expires_at > NOW()", (jti,))
+    revoked = cursor.fetchone() is not None
+    conn.close()
+    return revoked
 
 
 def recompute_user_role(user_id: str) -> str:
@@ -341,10 +404,12 @@ def recompute_user_role(user_id: str) -> str:
     cursor.execute(
         """
         SELECT COUNT(*) AS n FROM access_grants
-        WHERE caregiver_email = (SELECT email FROM users WHERE user_id = %s)
-          AND status = 'accepted'
+        WHERE status = 'accepted'
+          AND (caregiver_user_id = %s
+               OR (caregiver_user_id IS NULL
+                   AND caregiver_email = (SELECT email FROM users WHERE user_id = %s)))
         """,
-        (user_id,),
+        (user_id, user_id),
     )
     accepted = cursor.fetchone()["n"]
     cursor.execute("SELECT COUNT(*) AS n FROM lab_results WHERE user_id = %s", (user_id,))
@@ -478,6 +543,13 @@ def init_db():
         cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS login_intent TEXT NOT NULL DEFAULT 'patient'")
         # Grant access level: 'viewer' (read-only) or 'editor' (may edit records)
         cursor.execute("ALTER TABLE access_grants ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'viewer'")
+        cursor.execute("ALTER TABLE access_grants ADD COLUMN IF NOT EXISTS caregiver_user_id TEXT")
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS revoked_tokens (
+                jti TEXT PRIMARY KEY,
+                expires_at TIMESTAMPTZ NOT NULL
+            )
+        ''')
 
         # Indexes for performance on user_id lookups
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)')
@@ -511,7 +583,7 @@ def create_new_session(session_id: str, title: str, user_id: str = None):
     cursor = conn.cursor()
     cursor.execute(
         "INSERT INTO sessions (session_id, title, created_at, user_id) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
-        (session_id, title, datetime.now().strftime("%Y-%m-%d %H:%M"), user_id)
+        (session_id, encrypt_optional(title), datetime.now().strftime("%Y-%m-%d %H:%M"), user_id)
     )
     conn.commit()
     conn.close()
@@ -524,7 +596,7 @@ def save_message(session_id: str, role: str, content: str):
     cursor = conn.cursor()
     cursor.execute(
         "INSERT INTO messages (session_id, role, content) VALUES (%s, %s, %s)",
-        (session_id, role, content)
+        (session_id, role, encrypt_value(content))
     )
     conn.commit()
     conn.close()
@@ -540,7 +612,7 @@ def get_all_sessions(user_id: str = None):
         cursor.execute("SELECT session_id, title, created_at FROM sessions ORDER BY created_at DESC")
     sessions = cursor.fetchall()
     conn.close()
-    return sessions
+    return [(sid, decrypt_maybe(title), created) for sid, title, created in sessions]
 
 
 def get_session_messages(session_id: str):
@@ -550,7 +622,7 @@ def get_session_messages(session_id: str):
     cursor.execute("SELECT id, role, content FROM messages WHERE session_id = %s", (session_id,))
     messages = cursor.fetchall()
     conn.close()
-    return [{"id": id, "role": role, "content": content} for id, role, content in messages]
+    return [{"id": id, "role": role, "content": decrypt_maybe(content)} for id, role, content in messages]
 
 
 def update_message(message_id: int, content: str, session_id: str) -> bool:
@@ -559,7 +631,7 @@ def update_message(message_id: int, content: str, session_id: str) -> bool:
     cursor = conn.cursor()
     cursor.execute(
         "UPDATE messages SET content = %s WHERE id = %s AND session_id = %s",
-        (content, message_id, session_id),
+        (encrypt_value(content), message_id, session_id),
     )
     updated = cursor.rowcount > 0
     conn.commit()
@@ -629,7 +701,7 @@ def rename_session(session_id: str, new_title: str):
     """Renames the title of a specific chat session in the database."""
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("UPDATE sessions SET title = %s WHERE session_id = %s", (new_title, session_id))
+    cursor.execute("UPDATE sessions SET title = %s WHERE session_id = %s", (encrypt_optional(new_title), session_id))
     conn.commit()
     conn.close()
 
@@ -637,13 +709,14 @@ def rename_session(session_id: str, new_title: str):
 def save_lab_result(test_type: str, value: str, unit: str, test_date: str,
                     reference_range: str = None, notes: str = None, user_id: str = None) -> int:
     """Save a lab result with encrypted value. Returns the new row ID."""
+    value, unit = canonicalize_lab_value(test_type, value, unit)  # P2-2 choke point
     conn = get_db_connection()
     cursor = conn.cursor()
     encrypted_value = encrypt_value(value)
     cursor.execute(
         """INSERT INTO lab_results (test_type, value, unit, reference_range, test_date, notes, created_at, user_id)
            VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
-        (test_type, encrypted_value, unit, reference_range, test_date, notes,
+        (test_type, encrypted_value, unit, reference_range, test_date, encrypt_optional(notes),
          datetime.now().strftime("%Y-%m-%d %H:%M"), user_id)
     )
     row_id = cursor.fetchone()[0]
@@ -680,15 +753,19 @@ def get_lab_results(test_type: str = None, user_id: str = None):
 
     results = []
     for r in rows:
-        try:
-            decrypted_value = decrypt_value(r[2])
-        except Exception as e:
-            print(f"[get_lab_results] Decryption failed for row {r[0]}: {e}")
-            decrypted_value = "[decryption error]"
+        raw_val = r[2]
+        if is_encrypted_value(raw_val):
+            try:
+                decrypted_value = decrypt_value(raw_val)
+            except Exception as e:
+                print(f"[get_lab_results] Decryption failed for row {r[0]}: {e}")
+                decrypted_value = "[decryption error]"
+        else:
+            decrypted_value = raw_val
         results.append({
             "id": r[0], "test_type": r[1], "value": decrypted_value,
             "unit": r[3], "reference_range": r[4], "test_date": r[5],
-            "notes": r[6], "created_at": r[7]
+            "notes": decrypt_maybe(r[6]), "created_at": r[7]
         })
     return results
 
@@ -699,8 +776,13 @@ def update_lab_result(row_id: int, **kwargs):
     cursor = conn.cursor()
     allowed = {"test_type", "value", "unit", "reference_range", "test_date", "notes"}
     updates = {k: v for k, v in kwargs.items() if k in allowed and v is not None}
+    if "value" in updates and "unit" in updates:
+        _tt = updates.get("test_type", "")
+        updates["value"], updates["unit"] = canonicalize_lab_value(_tt, updates["value"], updates["unit"])
     if "value" in updates:
         updates["value"] = encrypt_value(updates["value"])
+    if "notes" in updates:
+        updates["notes"] = encrypt_optional(updates["notes"])
     if not updates:
         conn.close()
         return
@@ -728,7 +810,7 @@ def save_treatment(drug_name: str, dosage_mg: int, start_date: str,
     cursor.execute(
         """INSERT INTO treatments (drug_name, dosage_mg, start_date, end_date, reason_for_change, created_at, user_id)
            VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id""",
-        (drug_name, dosage_mg, start_date, end_date, reason_for_change,
+        (drug_name, dosage_mg, start_date, end_date, encrypt_optional(reason_for_change),
          datetime.now().strftime("%Y-%m-%d %H:%M"), user_id)
     )
     row_id = cursor.fetchone()[0]
@@ -756,7 +838,7 @@ def get_treatments(user_id: str = None):
     conn.close()
     return [
         {"id": r[0], "drug_name": r[1], "dosage_mg": r[2], "start_date": r[3],
-         "end_date": r[4], "reason_for_change": r[5]}
+         "end_date": r[4], "reason_for_change": decrypt_maybe(r[5])}
         for r in rows
     ]
 
@@ -767,6 +849,8 @@ def update_treatment(row_id: int, **kwargs):
     cursor = conn.cursor()
     allowed = {"drug_name", "dosage_mg", "start_date", "end_date", "reason_for_change"}
     updates = {k: v for k, v in kwargs.items() if k in allowed and v is not None}
+    if "reason_for_change" in updates:
+        updates["reason_for_change"] = encrypt_optional(updates["reason_for_change"])
     if not updates:
         conn.close()
         return
@@ -787,40 +871,81 @@ def delete_treatment(row_id: int):
 
 
 def delete_all_lab_data(user_id: str = None):
-    """Delete all lab results, treatments, settings, checkup records, and sessions for a user."""
+    """Dashboard RESET for one user: wipe health data and revoke grants.
+
+    NOT account erasure — the users row survives so the login/session stays
+    usable (frontend refetches the empty dashboard). Grants are revoked in
+    both directions so a caregiver loses access immediately after reset.
+    Use delete_account() for full erasure. Unscoped calls are refused.
+    """
+    if not user_id:
+        raise ValueError("delete_all_lab_data requires a user_id (unscoped wipe refused)")
     conn = get_db_connection()
     cursor = conn.cursor()
-    if user_id:
-        cursor.execute("DELETE FROM lab_results WHERE user_id = %s", (user_id,))
-        cursor.execute("DELETE FROM treatments WHERE user_id = %s", (user_id,))
-        cursor.execute("DELETE FROM user_settings WHERE user_id = %s", (user_id,))
-        cursor.execute("DELETE FROM checkup_records WHERE user_id = %s", (user_id,))
-        cursor.execute("DELETE FROM checkup_reminders WHERE user_id = %s", (user_id,))
-        cursor.execute("SELECT session_id FROM sessions WHERE user_id = %s", (user_id,))
-        session_ids = [row[0] for row in cursor.fetchall()]
-        if session_ids:
-            placeholders = ','.join(['%s'] * len(session_ids))
-            cursor.execute(f"DELETE FROM messages WHERE session_id IN ({placeholders})", session_ids)
-        cursor.execute("DELETE FROM sessions WHERE user_id = %s", (user_id,))
-    else:
-        cursor.execute("DELETE FROM lab_results")
-        cursor.execute("DELETE FROM treatments")
-        cursor.execute("DELETE FROM user_settings")
-        cursor.execute("DELETE FROM checkup_records")
-        cursor.execute("DELETE FROM checkup_reminders")
-        cursor.execute("DELETE FROM messages")
-        cursor.execute("DELETE FROM sessions")
+    cursor.execute("SELECT email FROM users WHERE user_id = %s", (user_id,))
+    row = cursor.fetchone()
+    email = row[0] if row else None
+    cursor.execute("DELETE FROM access_grants WHERE patient_id = %s", (user_id,))
+    if email:
+        cursor.execute("DELETE FROM access_grants WHERE caregiver_email = %s", (email,))
+    cursor.execute("DELETE FROM lab_results WHERE user_id = %s", (user_id,))
+    cursor.execute("DELETE FROM treatments WHERE user_id = %s", (user_id,))
+    cursor.execute("DELETE FROM user_settings WHERE user_id = %s", (user_id,))
+    cursor.execute("DELETE FROM checkup_records WHERE user_id = %s", (user_id,))
+    cursor.execute("DELETE FROM checkup_reminders WHERE user_id = %s", (user_id,))
+    cursor.execute("SELECT session_id FROM sessions WHERE user_id = %s", (user_id,))
+    session_ids = [row[0] for row in cursor.fetchall()]
+    if session_ids:
+        placeholders = ','.join(['%s'] * len(session_ids))
+        cursor.execute(f"DELETE FROM messages WHERE session_id IN ({placeholders})", session_ids)
+    cursor.execute("DELETE FROM sessions WHERE user_id = %s", (user_id,))
+    conn.commit()
+    conn.close()
+
+
+def delete_account(user_id: str):
+    """Full account erasure: grants (both directions), all user data, users row last."""
+    if not user_id:
+        raise ValueError("delete_account requires a user_id")
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT email FROM users WHERE user_id = %s", (user_id,))
+    row = cursor.fetchone()
+    email = row[0] if row else None
+    cursor.execute("DELETE FROM access_grants WHERE patient_id = %s", (user_id,))
+    if email:
+        cursor.execute("DELETE FROM access_grants WHERE caregiver_email = %s", (email,))
+    cursor.execute("SELECT session_id FROM sessions WHERE user_id = %s", (user_id,))
+    session_ids = [r[0] for r in cursor.fetchall()]
+    if session_ids:
+        placeholders = ','.join(['%s'] * len(session_ids))
+        cursor.execute(f"DELETE FROM messages WHERE session_id IN ({placeholders})", session_ids)
+    cursor.execute("DELETE FROM sessions WHERE user_id = %s", (user_id,))
+    cursor.execute("DELETE FROM lab_results WHERE user_id = %s", (user_id,))
+    cursor.execute("DELETE FROM treatments WHERE user_id = %s", (user_id,))
+    cursor.execute("DELETE FROM checkup_records WHERE user_id = %s", (user_id,))
+    cursor.execute("DELETE FROM checkup_reminders WHERE user_id = %s", (user_id,))
+    cursor.execute("DELETE FROM user_settings WHERE user_id = %s", (user_id,))
+    cursor.execute("DELETE FROM users WHERE user_id = %s", (user_id,))
     conn.commit()
     conn.close()
 
 
 def compute_milestones(user_id: str = None) -> list:
-    """Compute milestones on-the-fly from the latest BCR-ABL1 lab result."""
+    """Compute milestones from the full BCR-ABL1 history.
+
+    For each threshold: ``achieved``/``achieved_date``/``value_at_achievement``
+    reflect the FIRST result at or below the threshold (retained even if a
+    later result rises above it); ``currently_achieved`` reflects the latest
+    parseable result; ``lost`` is True when achieved before but not currently.
+    Unparseable/censored rows are skipped for dating (censored numeric forms
+    like "<0.0032" parse to their numeric bound).
+    """
+    from lab_values import parse_lab_numeric
+
     results = get_lab_results(test_type="bcr_abl1", user_id=user_id)
     if not results:
         return []
-
-    latest = max(results, key=lambda x: x["test_date"])
 
     milestones_def = [
         ("ccyr", 1.0, "Complete Cytogenetic Response"),
@@ -829,25 +954,27 @@ def compute_milestones(user_id: str = None) -> list:
         ("mr4_5", 0.0032, "MR4.5"),
     ]
 
+    # Chronological, parseable rows only: (test_date, raw_value, numeric)
+    parsed = []
+    for r in sorted(results, key=lambda x: str(x["test_date"])):
+        num = parse_lab_numeric(r.get("value"))
+        if num is not None:
+            parsed.append((r["test_date"], r.get("value"), num))
+
+    latest_num = parsed[-1][2] if parsed else None
+
     output = []
-    for milestone_type, threshold, label in milestones_def:
-        achieved = False
-        achieved_date = None
-        achieved_value = None
-        try:
-            cleaned = latest["value"].replace("%", "").replace(" ", "").strip()
-            val = float(cleaned)
-            if val <= threshold:
-                achieved = True
-                achieved_date = latest["test_date"]
-                achieved_value = latest["value"]
-        except (ValueError, TypeError):
-            pass
+    for milestone_type, threshold, _label in milestones_def:
+        first = next((p for p in parsed if p[2] <= threshold), None)
+        achieved = first is not None
+        currently = latest_num is not None and latest_num <= threshold
         output.append({
             "milestone_type": milestone_type,
             "achieved": achieved,
-            "achieved_date": achieved_date,
-            "value_at_achievement": achieved_value,
+            "achieved_date": first[0] if first else None,
+            "value_at_achievement": first[1] if first else None,
+            "currently_achieved": currently,
+            "lost": achieved and not currently,
         })
     return output
 
@@ -861,7 +988,7 @@ def save_checkup_record(checkup_date: str, doctor_advice: str = None,
     cursor.execute(
         """INSERT INTO checkup_records (checkup_date, doctor_advice, medications_bought, medication_cost, created_at, user_id)
            VALUES (%s, %s, %s, %s, %s, %s) RETURNING id""",
-        (checkup_date, doctor_advice, medications_bought, medication_cost,
+        (checkup_date, encrypt_optional(doctor_advice), encrypt_optional(medications_bought), encrypt_optional(medication_cost),
          datetime.now().strftime("%Y-%m-%d %H:%M"), user_id)
     )
     row_id = cursor.fetchone()[0]
@@ -881,8 +1008,8 @@ def get_checkup_records(user_id: str = None):
     rows = cursor.fetchall()
     conn.close()
     return [
-        {"id": r[0], "checkup_date": r[1], "doctor_advice": r[2],
-         "medications_bought": r[3], "medication_cost": r[4], "created_at": r[5]}
+        {"id": r[0], "checkup_date": r[1], "doctor_advice": decrypt_maybe(r[2]),
+         "medications_bought": decrypt_maybe(r[3]), "medication_cost": decrypt_maybe(r[4]), "created_at": r[5]}
         for r in rows
     ]
 
@@ -897,11 +1024,11 @@ def update_checkup_record(record_id: int, checkup_date: str = None,
     if checkup_date is not None:
         updates["checkup_date"] = checkup_date
     if doctor_advice is not None:
-        updates["doctor_advice"] = doctor_advice
+        updates["doctor_advice"] = encrypt_optional(doctor_advice)
     if medications_bought is not None:
-        updates["medications_bought"] = medications_bought
+        updates["medications_bought"] = encrypt_optional(medications_bought)
     if medication_cost is not None:
-        updates["medication_cost"] = medication_cost
+        updates["medication_cost"] = encrypt_optional(medication_cost)
     if updates:
         set_clause = ", ".join(f"{k} = %s" for k in updates)
         cursor.execute(f"UPDATE checkup_records SET {set_clause} WHERE id = %s", (*updates.values(), record_id))
@@ -932,7 +1059,13 @@ def get_setting(key: str, user_id: str = None) -> str | None:
 
 
 def save_setting(key: str, value: str, user_id: str = None):
-    """Save or update a user setting."""
+    """Save or update a user setting.
+
+    Sensitive keys (the per-user Gemini API key) are encrypted here, at the
+    DB layer, exactly once — callers must pass plaintext.
+    """
+    if key == "gemini_api_key" and value is not None:
+        value = encrypt_value(value)
     conn = get_db_connection()
     cursor = conn.cursor()
     if user_id:
@@ -955,7 +1088,7 @@ def save_checkup_reminder(reminder_date: str, bring_items: str, user_id: str) ->
     cursor = conn.cursor()
     cursor.execute(
         "INSERT INTO checkup_reminders (reminder_date, bring_items, created_at, user_id) VALUES (%s, %s, %s, %s) RETURNING id",
-        (reminder_date, bring_items, datetime.now().strftime("%Y-%m-%d %H:%M"), user_id)
+        (reminder_date, encrypt_optional(bring_items), datetime.now().strftime("%Y-%m-%d %H:%M"), user_id)
     )
     row_id = cursor.fetchone()[0]
     conn.commit()
@@ -973,7 +1106,7 @@ def get_checkup_reminders(user_id: str) -> list:
     )
     rows = cursor.fetchall()
     conn.close()
-    return [{"id": id, "reminder_date": rd, "bring_items": bi, "created_at": ca} for id, rd, bi, ca in rows]
+    return [{"id": id, "reminder_date": rd, "bring_items": decrypt_maybe(bi), "created_at": ca} for id, rd, bi, ca in rows]
 
 
 def update_checkup_reminder(reminder_id: int, reminder_date: str, bring_items: str) -> bool:
@@ -982,7 +1115,7 @@ def update_checkup_reminder(reminder_id: int, reminder_date: str, bring_items: s
     cursor = conn.cursor()
     cursor.execute(
         "UPDATE checkup_reminders SET reminder_date = %s, bring_items = %s WHERE id = %s",
-        (reminder_date, bring_items, reminder_id)
+        (reminder_date, encrypt_optional(bring_items), reminder_id)
     )
     updated = cursor.rowcount > 0
     conn.commit()
@@ -1013,16 +1146,15 @@ def cleanup_expired_reminders() -> int:
 
 
 def migrate_checkup_settings():
-    """Migrate next_checkup_date and next_checkup_bring_items from user_settings to checkup_reminders."""
+    """Migrate next_checkup_date and next_checkup_bring_items from user_settings to checkup_reminders.
+
+    Idempotent without a marker row: migrated source rows are deleted, so
+    later runs find nothing to do. (A global marker can't live in
+    user_settings: user_id is PK/NOT NULL and FK-references users.)
+    """
     conn = get_db_connection()
     cursor = conn.cursor()
-    
-    # Check if migration already done
-    cursor.execute("SELECT value FROM user_settings WHERE key = 'checkup_migration_done' LIMIT 1")
-    if cursor.fetchone():
-        conn.close()
-        return
-    
+
     # Get all users with checkup settings
     cursor.execute("SELECT user_id, value FROM user_settings WHERE key = 'next_checkup_date' AND value != ''")
     rows = cursor.fetchall()
@@ -1036,16 +1168,12 @@ def migrate_checkup_settings():
         # Insert into checkup_reminders
         cursor.execute(
             "INSERT INTO checkup_reminders (reminder_date, bring_items, created_at, user_id) VALUES (%s, %s, %s, %s)",
-            (checkup_date, bring_items, datetime.now().strftime("%Y-%m-%d %H:%M"), user_id)
+            (checkup_date, encrypt_optional(bring_items), datetime.now().strftime("%Y-%m-%d %H:%M"), user_id)
         )
         
         # Delete old keys
         cursor.execute("DELETE FROM user_settings WHERE key IN ('next_checkup_date', 'next_checkup_bring_items') AND user_id = %s", (user_id,))
-    
-    # Mark migration done
-    cursor.execute(
-        "INSERT INTO user_settings (key, value, user_id) VALUES ('checkup_migration_done', 'true', 'system') ON CONFLICT DO NOTHING"
-    )
-    
+
+
     conn.commit()
     conn.close()

@@ -1,11 +1,14 @@
 import { Box, Card, CardContent, Typography } from '@mui/material';
 import CheckCircleIcon from '@mui/icons-material/CheckCircle';
+import WarningAmberIcon from '@mui/icons-material/WarningAmber';
 import RadioButtonUncheckedIcon from '@mui/icons-material/RadioButtonUnchecked';
 
 interface Milestone {
   milestone_type: string;
   achieved: boolean;
   achieved_date: string | null;
+  currently_achieved?: boolean;
+  lost?: boolean;
 }
 
 interface Props {
@@ -38,6 +41,8 @@ export const MilestoneCards = ({ milestones }: Props) => {
         const info = MILESTONE_LABELS[type];
         const m = milestoneMap[type];
         const achieved = m?.achieved ?? false;
+        const currently = m?.currently_achieved ?? achieved;
+        const lost = m?.lost ?? false;
 
         return (
           <Card
@@ -45,8 +50,8 @@ export const MilestoneCards = ({ milestones }: Props) => {
             elevation={0}
             sx={{
               border: '1px solid',
-              borderColor: achieved ? 'rgba(42, 157, 143, 0.3)' : 'divider',
-              bgcolor: achieved
+              borderColor: lost ? 'warning.main' : currently ? 'rgba(42, 157, 143, 0.3)' : 'divider',
+              bgcolor: currently
                 ? (theme) => theme.palette.mode === 'dark'
                   ? 'rgba(42, 157, 143, 0.08)'
                   : 'rgba(42, 157, 143, 0.04)'
@@ -60,8 +65,10 @@ export const MilestoneCards = ({ milestones }: Props) => {
             }}
           >
             <CardContent sx={{ textAlign: 'center', py: 2.5, px: 1.5, '&:last-child': { pb: 2.5 } }}>
-              {achieved ? (
+              {currently ? (
                 <CheckCircleIcon sx={{ fontSize: 32, color: 'secondary.main' }} />
+              ) : lost ? (
+                <WarningAmberIcon sx={{ fontSize: 32, color: 'warning.main' }} />
               ) : (
                 <RadioButtonUncheckedIcon sx={{ fontSize: 32, color: 'text.secondary', opacity: 0.4 }} />
               )}
@@ -82,9 +89,9 @@ export const MilestoneCards = ({ milestones }: Props) => {
                 <Typography
                   variant="caption"
                   display="block"
-                  sx={{ mt: 0.75, color: 'secondary.main', fontSize: '0.6rem', fontWeight: 500 }}
+                  sx={{ mt: 0.75, color: lost ? 'warning.main' : 'secondary.main', fontSize: '0.6rem', fontWeight: 500 }}
                 >
-                  {m.achieved_date}
+                  {lost ? `Achieved ${m.achieved_date} · now above threshold` : m.achieved_date}
                 </Typography>
               )}
             </CardContent>

@@ -4,6 +4,7 @@ import { Box, Typography, Button, Paper, Stack } from '@mui/material';
 import LocalHospitalIcon from '@mui/icons-material/LocalHospital';
 import PeopleOutlineIcon from '@mui/icons-material/PeopleOutline';
 import { useAuth } from '../context/AuthContext';
+import { MedicalDisclaimer } from '../components/MedicalDisclaimer';
 
 export const LoginPage = () => {
   const navigate = useNavigate();
@@ -112,6 +113,8 @@ export const LoginPage = () => {
         <Typography variant="caption" color="text.secondary" sx={{ mt: 2, display: 'block' }}>
           Secure authentication powered by Google OAuth
         </Typography>
+
+        <MedicalDisclaimer sx={{ mt: 1.5, display: 'block', opacity: 0.75 }} />
       </Paper>
     </Box>
   );

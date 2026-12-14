@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 import os
 from authlib.integrations.starlette_client import OAuth
-from auth import create_jwt_token, get_current_user
+from auth import create_jwt_token, get_current_user, cookie_secure
 from database import create_user, get_user_by_id, recompute_user_role
 from api.rate_limit import rate_limit
 
@@ -100,7 +100,7 @@ async def google_callback(
         key="auth_token",
         value=jwt_token,
         httponly=True,
-        secure=os.getenv("COOKIE_SECURE", "false").lower() == "true",
+        secure=cookie_secure(),
         samesite="lax",
         max_age=24 * 60 * 60,
         path="/",
@@ -109,12 +109,26 @@ async def google_callback(
 
 
 @router.post("/logout")
-async def logout():
-    """Clear the auth cookie (idempotent)."""
+async def logout(request: Request):
+    """Revoke the current JWT (by jti, if present) and clear the auth cookie."""
+    token = request.cookies.get("auth_token")
+    authz = request.headers.get("authorization", "")
+    if not token and authz.lower().startswith("bearer "):
+        token = authz[7:]
+    if token:
+        try:
+            from auth import verify_jwt_token
+            from database import revoke_token
+
+            payload = verify_jwt_token(token)
+            if payload and payload.get("jti"):
+                revoke_token(payload["jti"], payload.get("exp"))
+        except Exception:
+            pass  # logout stays idempotent even if revocation storage is down
     response = {"message": "Logged out"}
     from fastapi.responses import JSONResponse
     resp = JSONResponse(response)
-    resp.delete_cookie(key="auth_token", path="/")
+    resp.delete_cookie(key="auth_token", path="/", secure=cookie_secure(), samesite="lax")
     return resp
 
 @router.post("/ws-ticket")

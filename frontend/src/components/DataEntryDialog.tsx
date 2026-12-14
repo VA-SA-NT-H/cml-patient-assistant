@@ -75,7 +75,9 @@ export const DataEntryDialog = ({ open, onClose, onSaved }: Props) => {
     const results: any[] = [];
 
     for (const t of tests) {
-      if (!t.value || isNaN(parseFloat(t.value))) continue;
+      // Accept censored values ("<0.0032") and "ND" like the backend parser
+      const numericPart = t.value?.trim().replace(/^[<>]/, '');
+      if (!t.value || (!numericPart || isNaN(parseFloat(numericPart)) ) && !/^ND$/i.test(t.value.trim())) continue;
       const preset = TEST_TYPES.find(p => p.key === t.key);
       results.push({
         test_type: t.key,
@@ -151,7 +153,8 @@ export const DataEntryDialog = ({ open, onClose, onSaved }: Props) => {
                   <Box key={t.key} sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
                     <TextField
                       label={preset?.label || t.key}
-                      type="number"
+                      type="text"
+                      inputMode="decimal"
                       value={t.value}
                       onChange={(e) => updateTestValue(i, e.target.value)}
                       placeholder={preset?.placeholder}
@@ -204,7 +207,8 @@ export const DataEntryDialog = ({ open, onClose, onSaved }: Props) => {
               />
               <TextField
                 label="Value"
-                type="number"
+                type="text"
+                inputMode="decimal"
                 value={customValue}
                 onChange={(e) => setCustomValue(e.target.value)}
                 size="small"
