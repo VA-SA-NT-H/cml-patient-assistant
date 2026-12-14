@@ -3,12 +3,14 @@ import { Box, Typography, Paper, Button, Stack, Chip } from '@mui/material';
 import PeopleOutlineIcon from '@mui/icons-material/PeopleOutline';
 import { apiClient } from '../api';
 import { useAuth } from '../context/AuthContext';
+import { MedicalDisclaimer } from './MedicalDisclaimer';
 
 interface Pending {
   id: number;
   patient_id: string;
   patient_name: string | null;
   created_at: string;
+  role?: string;
 }
 
 /**
@@ -109,7 +111,10 @@ export function WaitingForInvite() {
                   <Typography variant="body2" noWrap>
                     {inv.patient_name ?? 'A patient'}
                   </Typography>
-                  <Chip label="Read-only access" size="small" sx={{ mt: 0.5 }} />
+                  <Chip
+                    label={inv.role === 'editor' ? 'Can edit records' : 'Read-only access'}
+                    size="small" sx={{ mt: 0.5 }}
+                  />
                 </Box>
                 <Stack direction="row" spacing={1}>
                   <Button size="small" onClick={() => act(inv.id, false)}>
@@ -123,6 +128,9 @@ export function WaitingForInvite() {
             ))}
           </Stack>
         )}
+        <Box sx={{ mt: 3 }}>
+          <MedicalDisclaimer sx={{ opacity: 0.6 }} />
+        </Box>
       </Paper>
     </Box>
   );

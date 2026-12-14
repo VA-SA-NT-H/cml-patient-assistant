@@ -1,5 +1,5 @@
 from fastapi import APIRouter, HTTPException, UploadFile, File, Depends, Request
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import List, Optional
 import sys
 import os
@@ -9,15 +9,17 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from database import (
     save_lab_result, get_lab_results, update_lab_result, delete_lab_result,
     save_treatment, get_treatments, update_treatment, delete_treatment,
-    compute_milestones, delete_all_lab_data,
+    compute_milestones, delete_all_lab_data, delete_account,
     save_checkup_record, get_checkup_records, update_checkup_record, delete_checkup_record,
     get_setting, save_setting,
     save_checkup_reminder, get_checkup_reminders, update_checkup_reminder, delete_checkup_reminder
 )
 from api.upload_parser import parse_csv, parse_pdf, parse_image
 from lab_warnings import check_trends
+from lab_values import canonicalize_lab_value, normalize_test_type, validate_canonical_unit
 from datetime import datetime
-from auth import get_current_user
+from auth import get_current_user, cookie_secure
+from encryption import decrypt_maybe
 from api.access_guard import require_patient_access, require_patient_role, require_edit_access
 from api.rate_limit import rate_limit
 
@@ -64,12 +66,12 @@ def _require_magic(content: bytes, allowed_exts: tuple, filename: str) -> str:
 
 
 class LabResultCreate(BaseModel):
-    test_type: str
-    value: str
-    unit: str = ""
-    reference_range: Optional[str] = None
+    test_type: str = Field(max_length=100)
+    value: str = Field(max_length=50)
+    unit: str = Field(default="", max_length=30)
+    reference_range: Optional[str] = Field(default=None, max_length=200)
     test_date: str
-    notes: Optional[str] = None
+    notes: Optional[str] = Field(default=None, max_length=5000)
 
     @field_validator("test_type", "value", "test_date")
     @classmethod
@@ -102,14 +104,20 @@ class LabResultCreate(BaseModel):
             raise ValueError(f"test_date must be YYYY-MM-DD (got '{v}')")
         return v.strip()
 
+    @model_validator(mode="after")
+    def _canonicalize(self):
+        # Convert known units to canonical scale; unknown units -> 422 (P2-2)
+        self.value, self.unit = canonicalize_lab_value(self.test_type, self.value, self.unit)
+        return self
+
 
 class LabResultUpdate(BaseModel):
-    test_type: Optional[str] = None
-    value: Optional[str] = None
-    unit: Optional[str] = None
-    reference_range: Optional[str] = None
+    test_type: Optional[str] = Field(default=None, max_length=100)
+    value: Optional[str] = Field(default=None, max_length=50)
+    unit: Optional[str] = Field(default=None, max_length=30)
+    reference_range: Optional[str] = Field(default=None, max_length=200)
     test_date: Optional[str] = None
-    notes: Optional[str] = None
+    notes: Optional[str] = Field(default=None, max_length=5000)
 
     @field_validator("value")
     @classmethod
@@ -137,6 +145,14 @@ class LabResultUpdate(BaseModel):
         except ValueError:
             raise ValueError(f"test_date must be YYYY-MM-DD (got '{v}')")
         return v.strip()
+
+    @model_validator(mode="after")
+    def _canonicalize(self):
+        if self.value is not None and self.unit is not None and self.test_type:
+            self.value, self.unit = canonicalize_lab_value(self.test_type, self.value, self.unit)
+        elif self.unit is not None and self.test_type:
+            validate_canonical_unit(self.test_type, self.unit)
+        return self
 
 
 class LabResultResponse(BaseModel):
@@ -198,19 +214,19 @@ async def delete_lab_result_endpoint(result_id: int, user_id: str = Depends(requ
     return {"message": "Lab result deleted"}
 
 class TreatmentCreate(BaseModel):
-    drug_name: str
+    drug_name: str = Field(max_length=200)
     dosage_mg: int
     start_date: str
     end_date: Optional[str] = None
-    reason_for_change: Optional[str] = None
+    reason_for_change: Optional[str] = Field(default=None, max_length=5000)
 
 
 class TreatmentUpdate(BaseModel):
-    drug_name: Optional[str] = None
+    drug_name: Optional[str] = Field(default=None, max_length=200)
     dosage_mg: Optional[int] = None
     start_date: Optional[str] = None
     end_date: Optional[str] = None
-    reason_for_change: Optional[str] = None
+    reason_for_change: Optional[str] = Field(default=None, max_length=5000)
 
 
 class TreatmentResponse(BaseModel):
@@ -269,11 +285,12 @@ async def delete_treatment_endpoint(treatment_id: int, user_id: str = Depends(re
     return {"message": "Treatment deleted"}
 
 class BulkLabResult(BaseModel):
-    test_type: str
-    value: str
-    unit: str
+    test_type: str = Field(max_length=100)
+    value: str = Field(max_length=50)
+    unit: str = Field(default="", max_length=30)
+    reference_range: Optional[str] = Field(default=None, max_length=200)
     test_date: str
-    notes: Optional[str] = None
+    notes: Optional[str] = Field(default=None, max_length=5000)
 
     @field_validator("test_type", "value", "test_date")
     @classmethod
@@ -281,6 +298,11 @@ class BulkLabResult(BaseModel):
         if not v or not v.strip():
             raise ValueError("must not be empty")
         return v.strip()
+
+    @field_validator("test_type")
+    @classmethod
+    def _normalize_type(cls, v: str) -> str:
+        return normalize_test_type(v)
 
     @field_validator("value")
     @classmethod
@@ -305,9 +327,14 @@ class BulkLabResult(BaseModel):
             raise ValueError(f"test_date must be YYYY-MM-DD (got '{v}')")
         return v.strip()
 
+    @model_validator(mode="after")
+    def _canonicalize(self):
+        self.value, self.unit = canonicalize_lab_value(self.test_type, self.value, self.unit)
+        return self
+
 
 class BulkCreate(BaseModel):
-    results: List[BulkLabResult]
+    results: List[BulkLabResult] = Field(max_length=1000)
 
 
 @router.post("/upload-csv")
@@ -356,7 +383,8 @@ async def bulk_create_lab_results(data: BulkCreate, user_id: str = Depends(requi
     for r in data.results:
         save_lab_result(
             test_type=r.test_type, value=r.value, unit=r.unit,
-            test_date=r.test_date, notes=r.notes, user_id=user_id,
+            test_date=r.test_date, reference_range=r.reference_range,
+            notes=r.notes, user_id=user_id,
         )
         created += 1
     return {"created": created}
@@ -485,16 +513,16 @@ async def debug_milestones(patient_id: str = Depends(require_patient_access)):
 
 class CheckupRecordCreate(BaseModel):
     checkup_date: str
-    doctor_advice: Optional[str] = None
-    medications_bought: Optional[str] = None
-    medication_cost: Optional[str] = None
+    doctor_advice: Optional[str] = Field(default=None, max_length=5000)
+    medications_bought: Optional[str] = Field(default=None, max_length=5000)
+    medication_cost: Optional[str] = Field(default=None, max_length=5000)
 
 
 class CheckupRecordUpdate(BaseModel):
     checkup_date: Optional[str] = None
-    doctor_advice: Optional[str] = None
-    medications_bought: Optional[str] = None
-    medication_cost: Optional[str] = None
+    doctor_advice: Optional[str] = Field(default=None, max_length=5000)
+    medications_bought: Optional[str] = Field(default=None, max_length=5000)
+    medication_cost: Optional[str] = Field(default=None, max_length=5000)
 
 
 class CheckupRecordResponse(BaseModel):
@@ -507,12 +535,12 @@ class CheckupRecordResponse(BaseModel):
 
 
 class SettingsSave(BaseModel):
-    key: str
-    value: str
+    key: str = Field(max_length=100)
+    value: str = Field(max_length=10000)
 
 
 class ApiKeyValidate(BaseModel):
-    value: str
+    value: str = Field(max_length=1000)
 
 
 @router.get("/checkup-records", response_model=List[CheckupRecordResponse])
@@ -565,11 +593,11 @@ async def delete_checkup(record_id: int, user_id: str = Depends(require_edit_acc
 
 class CheckupReminderCreate(BaseModel):
     reminder_date: str
-    bring_items: str = ''
+    bring_items: str = Field(default='', max_length=5000)
 
 class CheckupReminderUpdate(BaseModel):
     reminder_date: str
-    bring_items: str = ''
+    bring_items: str = Field(default='', max_length=5000)
 
 class CheckupReminderResponse(BaseModel):
     id: int
@@ -643,17 +671,14 @@ async def has_api_key(user_id: str = Depends(get_current_user)):
 async def get_user_setting(key: str, user_id: str = Depends(get_current_user)):
     value = get_setting(key, user_id=user_id)
     if key == "gemini_api_key" and value:
-        return {"key": key, "value": _mask_key(value), "has_key": True}
+        return {"key": key, "value": _mask_key(decrypt_maybe(value)), "has_key": True}
     return {"key": key, "value": value}
 
 
 @router.post("/settings")
 async def save_user_setting(data: SettingsSave, user_id: str = Depends(get_current_user)):
-    value = data.value
-    if data.key == "gemini_api_key":
-        from encryption import encrypt_value
-        value = encrypt_value(value)
-    save_setting(data.key, value, user_id=user_id)
+    # database.save_setting encrypts sensitive keys (gemini_api_key) — pass plaintext
+    save_setting(data.key, data.value, user_id=user_id)
     return {"message": "Saved"}
 
 
@@ -700,6 +725,17 @@ async def validate_api_key(
 
 @router.delete("/reset")
 async def reset_dashboard(user_id: str = Depends(require_patient_role)):
-    """Delete all lab results, treatments, milestones, settings, checkup records, and sessions for current user."""
+    """Dashboard reset: wipe health data + revoke grants; account/login survive."""
     delete_all_lab_data(user_id=user_id)
     return {"message": "All data deleted"}
+
+
+@router.delete("/account")
+async def delete_account_endpoint(user_id: str = Depends(get_current_user)):
+    """Full account erasure (data + grants + user row). Clears the auth cookie."""
+    from fastapi.responses import JSONResponse
+
+    delete_account(user_id=user_id)
+    resp = JSONResponse({"message": "Account deleted"})
+    resp.delete_cookie(key="auth_token", path="/", secure=cookie_secure(), samesite="lax")
+    return resp

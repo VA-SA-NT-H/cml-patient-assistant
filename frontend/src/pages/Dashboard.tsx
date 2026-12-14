@@ -17,6 +17,7 @@ import { TreatmentTimeline } from '../components/TreatmentTimeline';
 import { LabSummaryTable } from '../components/LabSummaryTable';
 import { MilestoneCards } from '../components/MilestoneCards';
 import { WarningBanner } from '../components/WarningBanner';
+import { MedicalDisclaimer } from '../components/MedicalDisclaimer';
 import { formatDate } from '../utils/formatDate';
 import { DataEntryDialog } from '../components/DataEntryDialog';
 import { TreatmentEntryDialog } from '../components/TreatmentEntryDialog';
@@ -126,6 +127,7 @@ export const Dashboard = ({ refreshKey = 0 }: DashboardProps) => {
         <Typography variant="body2" color="text.secondary">
           Loading your data...
         </Typography>
+        <MedicalDisclaimer sx={{ opacity: 0.6, maxWidth: 420, textAlign: 'center' }} />
       </Box>
     );
   }
@@ -149,6 +151,7 @@ export const Dashboard = ({ refreshKey = 0 }: DashboardProps) => {
         <Button variant="outlined" size="small" onClick={fetchDashboard}>
           Try again
         </Button>
+        <MedicalDisclaimer sx={{ opacity: 0.6, maxWidth: 420, textAlign: 'center' }} />
       </Box>
     );
   }
@@ -435,11 +438,7 @@ export const Dashboard = ({ refreshKey = 0 }: DashboardProps) => {
           borderColor: 'divider',
         }}
       >
-        <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.6, opacity: 0.6 }}>
-          This tool is for informational support only and does not replace professional
-          medical advice. Always consult your healthcare provider before making changes
-          to your treatment.
-        </Typography>
+        <MedicalDisclaimer sx={{ opacity: 0.6 }} />
       </Box>
 
       {/* ── Reset Dialog (Step 1) ── */}

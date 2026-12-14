@@ -7,6 +7,12 @@ import sqlite3
 # Add backend to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
+# DANGER (P3-2): this file targets the removed SQLite/DATA_DIR API. The
+# module-level DB_NAME assignment is a no-op, so init_db()/create_user()
+# would run against the ambient DATABASE_URL (possibly production).
+# Skipped until rewritten against a disposable Postgres.
+pytestmark = pytest.mark.skip(reason="stale SQLite-era tests; rewrite for Postgres (P3)")
+
 def test_create_user():
     with tempfile.TemporaryDirectory() as tmpdir:
         os.environ["DATA_DIR"] = tmpdir

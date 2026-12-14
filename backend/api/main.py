@@ -11,7 +11,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 ENVIRONMENT = os.getenv("ENVIRONMENT", os.getenv("ENV", "development")).strip().lower()
-IS_PRODUCTION = ENVIRONMENT == "production"
+# Production-like names ('prod', 'staging') must harden identically —
+# exact-match on "production" would fail open on a naming variant.
+IS_PRODUCTION = ENVIRONMENT in {"production", "prod", "staging"}
 
 from api.routes import router
 from api.lab_routes import router as lab_router
@@ -55,8 +57,8 @@ app = FastAPI(
 # Fail fast if unset instead of signing cookies with a public default.
 _session_secret = os.getenv("JWT_SECRET")
 if not _session_secret:
-    raise RuntimeError("JWT_SECRET environment variable is required (no fallback secret allowed)")
-app.add_middleware(SessionMiddleware, secret_key=_session_secret)
+    raise RuntimeError("JWT_SECRET environment variable is required (no fallback secret opencode)")
+app.add_middleware(SessionMiddleware, secret_key=_session_secret, https_only=IS_PRODUCTION)
 
 # CORS for React frontend.
 # Production: only explicitly configured origins — localhost is never allowed.
@@ -68,16 +70,29 @@ _extra_origins = [
     if o.strip()
 ]
 
-if IS_PRODUCTION:
-    _candidates = _extra_origins + ([FRONTEND_URL] if FRONTEND_URL else [])
-    ALLOWED_ORIGINS = list(dict.fromkeys(
-        o for o in _candidates if o and not o.startswith("http://localhost")
+def _validate_prod_origins(candidates) -> list:
+    """Production CORS origins: explicit only, wildcard rejected, localhost dropped."""
+    if any(str(o).strip() == "*" for o in candidates):
+        raise RuntimeError(
+            "Wildcard '*' origin is not allowed in production with credentialed CORS; "
+            "set FRONTEND_URL / ALLOWED_ORIGINS to the real frontend origin"
+        )
+    origins = list(dict.fromkeys(
+        o.strip().rstrip("/")
+        for o in candidates
+        if o and str(o).strip() and not str(o).strip().startswith("http://localhost")
     ))
-    if not ALLOWED_ORIGINS:
+    if not origins:
         raise RuntimeError(
             "ENVIRONMENT=production requires FRONTEND_URL (or ALLOWED_ORIGINS) "
             "to be set to the real frontend origin"
         )
+    return origins
+
+
+if IS_PRODUCTION:
+    _candidates = _extra_origins + ([FRONTEND_URL] if FRONTEND_URL else [])
+    ALLOWED_ORIGINS = _validate_prod_origins(_candidates)
 else:
     ALLOWED_ORIGINS = list(dict.fromkeys(
         ["http://localhost:3000", "http://localhost:5173"]
@@ -116,6 +131,18 @@ _DEFAULT_CSP = (
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
     """Defense-in-depth response headers for the API and any served SPA."""
+    # CSRF/Origin guard for cookie-authenticated mutations: browsers always
+    # send Origin on cross-origin POSTs; non-browser clients omit it and
+    # Bearer-authenticated calls (no ambient cookie credential) are exempt.
+    if (
+        request.method not in ("GET", "HEAD", "OPTIONS")
+        and "auth_token" in request.cookies
+        and "authorization" not in request.headers
+    ):
+        _origin = request.headers.get("origin")
+        if _origin and _origin.rstrip("/") not in ALLOWED_ORIGINS:
+            return JSONResponse({"detail": "Forbidden origin"}, status_code=403)
+
     response = await call_next(request)
 
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -139,7 +166,7 @@ async def security_headers(request: Request, call_next):
             os.getenv("CSP_POLICY", _DEFAULT_CSP),
         )
 
-    _hsts = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+    _hsts = IS_PRODUCTION or os.getenv("COOKIE_SECURE", "false").lower() == "true"
     if IS_PRODUCTION and (request.url.scheme == "https" or _hsts):
         response.headers.setdefault(
             "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
@@ -215,6 +242,13 @@ async def serve_frontend(request: Request, full_path: str):
 @app.websocket("/ws/chat")
 async def websocket_endpoint(websocket: WebSocket, token: str = None,
                              ticket: str = None, patient_id: str = None):
+    # Origin guard (CSWSH): browsers send Origin on WS handshakes; reject
+    # origins outside the CORS allowlist before any credential is honored.
+    _ws_origin = websocket.headers.get("origin")
+    if _ws_origin and _ws_origin.rstrip("/") not in ALLOWED_ORIGINS:
+        await websocket.close(code=4403, reason="Forbidden origin")
+        return
+
     # Resolve identity: short-lived ticket (preferred) > legacy JWT query param
     # > HttpOnly auth_token cookie (same-site setups).
     user_id = None

@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import {
   Box, Typography, TextField, Button, Alert, CircularProgress,
   Card, CardContent, IconButton, InputAdornment,
+  Dialog, DialogTitle, DialogContent, DialogActions,
 } from '@mui/material';
 import Visibility from '@mui/icons-material/Visibility';
 import VisibilityOff from '@mui/icons-material/VisibilityOff';
@@ -10,6 +11,7 @@ import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
 import LogoutIcon from '@mui/icons-material/Logout';
 import { apiClient } from '../api';
 import { useAuth } from '../context/AuthContext';
+import { MedicalDisclaimer } from '../components/MedicalDisclaimer';
 
 type Step = 'input' | 'validating' | 'saving' | 'done';
 
@@ -41,6 +43,23 @@ export const Settings = () => {
   const [keyError, setKeyError] = useState('');
   const [keySaving, setKeySaving] = useState(false);
   const [step, setStep] = useState<Step>('input');
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+
+  const handleDeleteAccount = async () => {
+    try {
+      setDeletingAccount(true);
+      setDeleteError('');
+      await apiClient.delete('/api/account');
+      logout();
+    } catch {
+      setDeleteError('Could not delete your account. Please try again.');
+    } finally {
+      setDeletingAccount(false);
+    }
+  };
 
   useEffect(() => {
     fetchApiKeyStatus();
@@ -427,6 +446,58 @@ export const Settings = () => {
             ))}
           </Box>
         </Box>
+
+        {/* Danger zone: permanent account erasure */}
+        <Box sx={{ mt: 5, pt: 3, borderTop: '1px solid', borderColor: 'error.main' }}>
+          <Typography variant="h6" color="error" sx={{ fontWeight: 600, mb: 0.5 }}>
+            Delete account
+          </Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+            Permanently deletes your account, all lab results, treatments, messages,
+            and access grants. Caregivers will immediately lose access. This cannot be undone.
+          </Typography>
+          <Button variant="outlined" color="error" onClick={() => setDeleteOpen(true)}>
+            Delete my account
+          </Button>
+        </Box>
+
+        <Box sx={{ mt: 4 }}>
+          <MedicalDisclaimer sx={{ opacity: 0.6 }} />
+        </Box>
+
+        <Dialog
+          open={deleteOpen}
+          onClose={() => !deletingAccount && setDeleteOpen(false)}
+          PaperProps={{ sx: { borderRadius: 3, minWidth: { xs: 'auto', sm: 400 }, mx: { xs: 2, sm: 0 } } }}
+        >
+          <DialogTitle sx={{ fontFamily: '"Space Grotesk", sans-serif', fontWeight: 600 }}>
+            Delete your account permanently?
+          </DialogTitle>
+          <DialogContent>
+            <Typography color="text.secondary" variant="body2" sx={{ mb: 2 }}>
+              All of your records and access grants will be erased. Type DELETE to confirm.
+            </Typography>
+            <TextField
+              fullWidth size="small" label="Type DELETE to confirm"
+              value={deleteConfirm} onChange={(e) => setDeleteConfirm(e.target.value)}
+            />
+            {deleteError && (
+              <Alert severity="error" sx={{ mt: 2 }}>{deleteError}</Alert>
+            )}
+          </DialogContent>
+          <DialogActions sx={{ px: 3, pb: 2.5 }}>
+            <Button onClick={() => setDeleteOpen(false)} color="inherit" disabled={deletingAccount}>
+              Cancel
+            </Button>
+            <Button
+              onClick={handleDeleteAccount} color="error" variant="contained"
+              disabled={deleteConfirm !== 'DELETE' || deletingAccount}
+            >
+              {deletingAccount ? <CircularProgress size={16} sx={{ mr: 1, color: 'white' }} /> : null}
+              {deletingAccount ? 'Deleting…' : 'Delete everything'}
+            </Button>
+          </DialogActions>
+        </Dialog>
       </Box>
     </Box>
   );

@@ -94,8 +94,9 @@ const getMarkerPosition = (value: number, config: ZoneConfig): number => {
 export const CBCResults = ({ testType, title, unit, data }: Props) => {
   const { mode } = useTheme();
   const config = ZONE_CONFIGS[testType];
+  const validData = data.filter(d => !isNaN(parseFloat(d.value)));
 
-  if (!config || data.length === 0) {
+  if (!config || validData.length === 0) {
     return (
       <Box
         sx={{
@@ -116,14 +117,14 @@ export const CBCResults = ({ testType, title, unit, data }: Props) => {
     );
   }
 
-  const latest = data[data.length - 1];
+  const latest = validData[validData.length - 1];
   const latestValue = parseFloat(latest.value);
   const zone = getZoneForValue(latestValue, config);
   const markerPos = getMarkerPosition(latestValue, config);
 
   let trend: 'improving' | 'stable' | 'rising' | null = null;
-  if (data.length >= 2) {
-    const prev = parseFloat(data[data.length - 2].value);
+  if (validData.length >= 2) {
+    const prev = parseFloat(validData[validData.length - 2].value);
     const diff = latestValue - prev;
     if (Math.abs(diff) < 0.1) trend = 'stable';
     else if (testType === 'cbc_hemoglobin') {
@@ -138,7 +139,7 @@ export const CBCResults = ({ testType, title, unit, data }: Props) => {
   }
 
   // Prepare chart data
-  const chartData = data.map(d => ({
+  const chartData = validData.map(d => ({
     date: d.test_date,
     value: parseFloat(d.value),
   }));

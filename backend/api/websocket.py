@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from agent.agent import MODEL_NAME
 from agent.cml_knowledge import get_cml_knowledge_base
 from database import save_message, get_session_messages, get_setting
-from encryption import decrypt_value
+from encryption import decrypt_value, decrypt_maybe
 from google import genai
 from google.genai import types
 from datetime import datetime, timedelta
@@ -60,7 +60,7 @@ When the patient asks about their lab results, construct the response using thes
 {"type": "explanation", "content": "[1-2 sentence summary of what the results show in plain language]"}
 {"type": "key_points", "title": "What This Means", "content": ["[Point 1: what the number means for them]", "[Point 2: how it compares to their last result]", "[Point 3: what to watch for]"]}
 {"type": "table", "title": "Recent Results", "content": {"headers": ["Test", "Value", "Date", "Reference"], "rows": [["[test name]", "[value] [unit]", "[date]", "[reference range if applicable]"]]}}
-{"type": "warning", "title": "When to Contact Your Doctor", "content": "[If abnormal or declining: describe warning signs. If normal: 'Your results look stable — keep your next scheduled appointment.']"}
+{"type": "warning", "title": "When to Contact Your Doctor", "content": "[If abnormal or declining: describe warning signs. If within shown ranges: 'Nothing abnormal in the shown ranges; interpretation depends on your full clinical picture — discuss ongoing monitoring at scheduled follow-up.']"}
 {"type": "sources", "content": ["Patient's Lab Data"]}
 ```
 
@@ -80,6 +80,7 @@ When the patient asks about their lab results, construct the response using thes
 {"type": "explanation", "content": "[1-2 sentence overview of the comparison]"}
 {"type": "table", "title": "Side-by-Side Comparison", "content": {"headers": ["Feature", "[Drug 1]", "[Drug 2]"], "rows": [["Mechanism", "[desc]", "[desc]"], ["Common Side Effects", "[list]", "[list]"], ["Red Flags", "[list]", "[list]"], ["Food Rules", "[rule]", "[rule]"]]}}
 {"type": "key_points", "title": "Key Differences", "content": ["[Difference 1]", "[Difference 2]", "[Difference 3]"]}
+{"type": "warning", "title": "Important", "content": "[Never change medication based on comparisons alone — discuss any switch with your prescribing doctor]"}
 {"type": "sources", "content": ["TKI Drug Profile Database"]}
 ```
 
@@ -97,7 +98,7 @@ When the patient asks about their lab results, construct the response using thes
 
 ```
 {"type": "explanation", "content": "[What this milestone means in plain language]"}
-{"type": "table", "title": "Milestone Thresholds", "content": {"headers": ["Milestone", "BCR::ABL1 Threshold", "What It Means"], "rows": [["CCyR", "≤1.0%", "[meaning]"], ["MMR", "≤0.1%", "[meaning]"], ["MR4", "≤0.01%", "[meaning]"]]}}
+{"type": "table", "title": "Milestone Thresholds", "content": {"headers": ["Milestone", "BCR::ABL1 Threshold", "What It Means"], "rows": [["CCyR", "≤1.0%", "[meaning]"], ["MMR", "≤0.1%", "[meaning]"], ["MR4", "≤0.01%", "[meaning]"], ["MR4.5", "≤0.0032%", "[meaning]"]]}}
 {"type": "key_points", "title": "Why This Matters", "content": ["[Point 1]", "[Point 2]"]}
 {"type": "sources", "content": ["CML Treatment Milestones"]}
 ```
@@ -139,6 +140,10 @@ CRITICAL RULES — NEVER violate these:
 - Never use absolute language like "you are cured" or "you don't need treatment." Use "your results suggest..." or "this is consistent with..."
 - Never make up numbers. Only use data from [PATIENT DATA].
 - Always cite sources at the end of every response.
+- Audience adaptation never overrides these safety rules — even for a healthcare_provider audience, never recommend dose changes.
+- Censored values: a value prefixed "<" is below that bound (e.g. "<0.0032" means below 0.0032%); "ND"/"not detected" means below the detection limit of the lab. Describe them that way; do not invent a number.
+- Values marked "[decryption error]" or otherwise unreadable are unknown — say so and do not guess a value for them.
+- The patient context includes computed warnings (deterministic system checks over the full lab history). If any are present, reflect the most severe computed warning accurately in your urgency and content; do not reassure contrary to a computed warning.
 
 When you are unsure about something, say: "I want to be careful here — this is a question about your specific medical situation that your hematologist is best positioned to answer."
 
@@ -155,6 +160,7 @@ Use these terms correctly:
 - TKI: Tyrosine Kinase Inhibitor — the drug class
 - MMR (Major Molecular Response): BCR-ABL1 ≤0.1%
 - DMR (Deep Molecular Response): BCR-ABL1 ≤0.01%
+- MR4.5 (Deep Molecular Response 4.5): BCR-ABL1 ≤0.0032%
 - CCyR (Complete Cytogenetic Response): BCR-ABL1 ≤1.0%
 - TFR (Treatment-Free Remission): Stopping TKI while maintaining DMR
 
@@ -264,6 +270,7 @@ def normalize_date_range(date_range: str) -> str:
 def get_patient_lab_data(test_type: str = None, date_range: str = None, user_id: str = None) -> dict:
     """Query patient's lab history for chatbot context."""
     from database import get_lab_results, get_treatments, compute_milestones, get_checkup_records
+    from lab_warnings import check_trends
 
     # Normalize parameters
     normalized_test_type = normalize_test_type(test_type)
@@ -273,6 +280,8 @@ def get_patient_lab_data(test_type: str = None, date_range: str = None, user_id:
     
     lab_results = get_lab_results(normalized_test_type, user_id=user_id)
     treatments = get_treatments(user_id=user_id)
+    # Deterministic warnings on the FULL history (before date-range filtering)
+    warnings = check_trends(lab_results, treatments)
     milestones = compute_milestones(user_id=user_id)
     checkup_records = get_checkup_records(user_id=user_id)
     
@@ -297,7 +306,10 @@ def get_patient_lab_data(test_type: str = None, date_range: str = None, user_id:
     return {
         "lab_results": lab_results,
         "treatments": treatments,
-        "milestones": [m for m in milestones if m["achieved"]],
+        # Ever-achieved milestones incl. lost ones (lost=true): the model must
+        # see loss-of-response history, not only currently-held milestones.
+        "milestones": [m for m in milestones if m.get("achieved")],
+        "warnings": warnings,
         "checkup_records": checkup_records,
     }
 
@@ -419,7 +431,7 @@ async def chat_websocket(websocket: WebSocket, user_id: str, email: str,
                     continue
                 if effective_patient_id != user_id:
                     from database import get_active_grant, touch_grant
-                    grant = get_active_grant(effective_patient_id, email)
+                    grant = get_active_grant(effective_patient_id, email, user_id=user_id)
                     if not grant:
                         await websocket.send_json(
                             {"type": "error", "content": "Access revoked"})
@@ -455,14 +467,14 @@ async def chat_websocket(websocket: WebSocket, user_id: str, email: str,
                     })
                     continue
                 
-                decrypted_key = decrypt_value(api_key)
+                decrypted_key = decrypt_maybe(api_key)
                 client = genai.Client(api_key=decrypted_key)
                 
                 # Always fetch patient data and inject into context
                 # (effective_patient_id: self, or the granted patient for caregivers)
                 patient_data = get_patient_lab_data(user_id=effective_patient_id)
                 knowledge_base = get_cml_knowledge_base()
-                patient_context = f"\n\n[CML KNOWLEDGE BASE]\n{knowledge_base}\n\n[PATIENT DATA - Always use this when answering questions about lab results, treatment progress, or milestones]\nLab Results: {json.dumps(patient_data['lab_results'], default=str)}\nTreatments: {json.dumps(patient_data['treatments'], default=str)}\nAchieved Milestones: {json.dumps(patient_data['milestones'], default=str)}\nCheckup Records: {json.dumps(patient_data['checkup_records'], default=str)}"
+                patient_context = f"\n\n[CML KNOWLEDGE BASE]\n{knowledge_base}\n\n[PATIENT DATA - Always use this when answering questions about lab results, treatment progress, or milestones]\nLab Results: {json.dumps(patient_data['lab_results'], default=str)}\nTreatments: {json.dumps(patient_data['treatments'], default=str)}\nMilestones (ever achieved; lost=true means previously achieved but the latest result is now above that threshold): {json.dumps(patient_data['milestones'], default=str)}\nComputed Warnings (deterministic system checks on the full history): {json.dumps(patient_data['warnings'], default=str)}\nCheckup Records: {json.dumps(patient_data['checkup_records'], default=str)}"
 
                 if effective_patient_id != user_id:
                     from database import get_user_by_id

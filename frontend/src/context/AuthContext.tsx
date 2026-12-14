@@ -21,6 +21,7 @@ interface AuthState {
   user: User | null;
   token: string | null;
   isAuthenticated: boolean;
+  authChecked: boolean;
   role: string | null;
   intent: string | null;
   grants: Grant[];
@@ -37,6 +38,7 @@ const AuthContext = createContext<AuthState | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
   const [token, setToken] = useState<string | null>(localStorage.getItem('token'));
   const [grants, setGrants] = useState<Grant[]>([]);
   const [grantsLoaded, setGrantsLoaded] = useState(false);
@@ -54,6 +56,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [token]);
 
   const fetchUser = async () => {
+    setAuthChecked(false);
     try {
       const response = await apiClient.get('/auth/me');
       if (response.ok) {
@@ -71,6 +74,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch (error) {
       // Transient network failure: do not wipe the session
       console.error('Failed to fetch user profile:', error);
+    } finally {
+      // Bootstrap settled (success, 401 via apiClient throw, or network
+      // failure): ProtectedRoute may now decide from user/isAuthenticated.
+      // Cookie-only logins have no localStorage token to gate on.
+      setAuthChecked(true);
     }
   };
 
@@ -113,6 +121,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const logout = () => {
+    // Clear the HttpOnly auth cookie server-side too (best effort) so the
+    // 24h credential does not survive sign-out on a shared browser.
+    fetch(`${apiClient.getBaseUrl()}/auth/logout`, { method: 'POST', credentials: 'include' })
+      .catch(() => { /* local cleanup still proceeds */ });
     localStorage.removeItem('token');
     setToken(null);
     setUser(null);
@@ -132,6 +144,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user,
       token,
       isAuthenticated: !!user,
+      authChecked,
       role: user?.role ?? null,
       intent: user?.intent ?? null,
       grants,

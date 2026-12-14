@@ -83,7 +83,7 @@ async def list_incoming(info: dict = Depends(get_current_user_info)):
 @router.post("/incoming/{invite_id}/accept")
 async def accept(invite_id: int, info: dict = Depends(get_current_user_info)):
     try:
-        return accept_invite(invite_id, _norm(info["email"]))
+        return accept_invite(invite_id, _norm(info["email"]), caregiver_user_id=info["user_id"])
     except ValueError:
         raise HTTPException(404, "Invite not found")
 
@@ -98,7 +98,7 @@ async def decline(invite_id: int, info: dict = Depends(get_current_user_info)):
 @router.get("/patients")
 async def list_patients(info: dict = Depends(get_current_user_info)):
     """Active grants for the current caregiver (drives the patient switcher)."""
-    grants = get_active_grants_for_caregiver(_norm(info["email"]))
+    grants = get_active_grants_for_caregiver(_norm(info["email"]), user_id=info["user_id"])
     out = []
     for g in grants:
         p = get_user_by_id(g["patient_id"]) or {}

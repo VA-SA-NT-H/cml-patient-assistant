@@ -12,6 +12,7 @@ Usage:
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections import defaultdict, deque
@@ -21,15 +22,28 @@ from fastapi import HTTPException, Request
 
 _lock = threading.Lock()
 _buckets: dict[str, Deque[float]] = defaultdict(deque)
+_MAX_BUCKETS = 10_000
+_SWEEP_MAX_AGE_SECONDS = 3600.0
+
+
+def _trust_proxy_headers() -> bool:
+    """X-Forwarded-For is client-spoofable unless a trusted proxy sets it.
+
+    Only honor it when the deployment opts in via TRUST_PROXY_HEADERS=true
+    (your platform proxy must strip/overwrite inbound XFF).
+    """
+    return os.getenv("TRUST_PROXY_HEADERS", "false").strip().lower() == "true"
 
 
 def client_key(request: Optional[Request], scope: str) -> str:
-    """Identify the caller: first X-Forwarded-For hop (proxy-aware) else peer IP."""
+    """Identify the caller: trusted-proxy XFF first hop, else peer IP."""
     ip = "unknown"
     if request is not None:
-        forwarded = request.headers.get("x-forwarded-for")
+        forwarded = request.headers.get("x-forwarded-for") if _trust_proxy_headers() else None
         if forwarded:
-            ip = forwarded.split(",")[0].strip()
+            # Last hop was appended by the nearest trusted proxy; earlier
+            # entries are client-supplied and may be spoofed.
+            ip = forwarded.split(",")[-1].strip()
         elif request.client and request.client.host:
             ip = request.client.host
     return f"{scope}:{ip}"
@@ -47,7 +61,16 @@ def check(key: str, limit: int, window_seconds: float) -> None:
                 status_code=429,
                 detail="Too many requests — please wait a moment and try again.",
             )
+        # Bound memory under rotating-key abuse: sweep stale buckets when
+        # the table grows past capacity (buckets idle >1h are dropped).
+        if len(_buckets) > _MAX_BUCKETS:
+            for stale_key in [
+                k for k, q in _buckets.items()
+                if not q or now - q[-1] > _SWEEP_MAX_AGE_SECONDS
+            ]:
+                del _buckets[stale_key]
         queue.append(now)
+        _buckets[key] = queue
 
 
 def rate_limit(limit: int, window_seconds: float, scope: str):

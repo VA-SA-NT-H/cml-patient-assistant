@@ -1,37 +1,10 @@
 from datetime import datetime, timedelta
-import re
 
+from lab_values import parse_lab_date, parse_lab_numeric
 
-def _parse_numeric(value) -> float | None:
-    """Best-effort numeric parse for lab values.
-
-    Handles censored forms ("<0.0032" -> 0.0032, "<0.01" -> 0.01, "ND" -> None)
-    and returns None for anything else (empty, "[decryption error]", "1,200",
-    unit-suffixed strings, etc.) so callers can skip rather than crash.
-    """
-    if value is None:
-        return None
-    s = str(value).strip()
-    if not s:
-        return None
-    s = s.replace(",", "")
-    body = s[1:] if s[0] in "<>" else s
-    if body.upper() in ("ND", "NOT DETECTED", "UNDETECTABLE"):
-        return None
-    m = re.match(r"^(-?\d+(?:\.\d+)?)(?:[a-zA-Z/%]*)$", body)
-    if not m:
-        return None
-    try:
-        return float(m.group(1))
-    except ValueError:
-        return None
-
-
-def _parse_date(value) -> datetime | None:
-    try:
-        return datetime.strptime(str(value).strip(), "%Y-%m-%d")
-    except (ValueError, TypeError, AttributeError):
-        return None
+# Backwards-compatible aliases (parsing lives in lab_values.py)
+_parse_numeric = parse_lab_numeric
+_parse_date = parse_lab_date
 
 
 def check_trends(lab_results: list[dict], treatments: list[dict]) -> list[dict]:
@@ -84,12 +57,12 @@ def check_trends(lab_results: list[dict], treatments: list[dict]) -> list[dict]:
                         "message": "Your BCR-ABL1 levels have been trending upward. Please discuss with your hematologist.",
                     })
 
-        # Loss of MMR
-        if was_below_mmr and latest_value > 0.1:
+        # Loss of MMR (suppressed when CCyR loss also fires — it subsumes MMR loss)
+        if was_below_mmr and latest_value > 0.1 and not (was_below_ccyr and latest_value > 1.0):
             warnings.append({
                 "severity": "critical",
                 "condition": "loss_of_mmr",
-                "message": "Your BCR-ABL1 has risen above the MMR threshold (0.1%). Contact your hematologist urgently.",
+                "message": "Your BCR-ABL1 has risen above the MMR threshold (0.1%). Please contact your hematologist promptly to discuss this change.",
             })
 
         # Loss of CCyR
@@ -97,7 +70,7 @@ def check_trends(lab_results: list[dict], treatments: list[dict]) -> list[dict]:
             warnings.append({
                 "severity": "critical",
                 "condition": "loss_of_ccyr",
-                "message": "Your BCR-ABL1 has risen above 1%. This requires immediate medical attention.",
+                "message": "Your BCR-ABL1 has risen above the CCyR threshold (1%). Please contact your hematologist promptly to discuss this result.",
             })
 
     # CBC warnings (skip rows whose values cannot be parsed)
@@ -110,8 +83,8 @@ def check_trends(lab_results: list[dict], treatments: list[dict]) -> list[dict]:
         if latest_wbc is not None and latest_wbc < 1.0:
             warnings.append({
                 "severity": "critical",
-                "condition": "severe_neutropenia",
-                "message": "Your WBC is critically low. Seek immediate medical attention.",
+                "condition": "critically_low_wbc",
+                "message": "Your WBC is critically low. Contact your care team promptly — very low white cell counts can increase infection risk.",
             })
 
     cbc_plt = sorted(
@@ -124,7 +97,7 @@ def check_trends(lab_results: list[dict], treatments: list[dict]) -> list[dict]:
             warnings.append({
                 "severity": "high",
                 "condition": "severe_thrombocytopenia",
-                "message": "Your platelet count is dangerously low. Contact your doctor.",
+                "message": "Your platelet count is dangerously low. Please contact your care team promptly to discuss this result.",
             })
 
     cbc_hgb = sorted(
@@ -137,8 +110,20 @@ def check_trends(lab_results: list[dict], treatments: list[dict]) -> list[dict]:
             warnings.append({
                 "severity": "high",
                 "condition": "severe_anemia",
-                "message": "Your hemoglobin is severely low. Contact your doctor.",
+                "message": "Your hemoglobin is severely low. Please contact your care team promptly to discuss this result.",
             })
+
+    # Data-quality: latest CBC value unparseable (mirrors the BCR-ABL1 check)
+    cbc_unparsed_latest = sum(
+        1 for rows in (cbc_wbc, cbc_plt, cbc_hgb)
+        if rows and _parse_numeric(rows[-1].get("value")) is None
+    )
+    if cbc_unparsed_latest:
+        warnings.append({
+            "severity": "medium",
+            "condition": "unparseable_cbc_values",
+            "message": f"{cbc_unparsed_latest} CBC result(s) could not be interpreted (e.g. non-numeric). Please review these entries.",
+        })
 
     # Stale data warning
     all_results = sorted(lab_results, key=lambda x: str(x["test_date"]))

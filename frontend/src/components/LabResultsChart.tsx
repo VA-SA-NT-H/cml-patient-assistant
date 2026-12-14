@@ -89,8 +89,9 @@ const getMarkerPosition = (value: number): number => {
 
 export const LabResultsChart = ({ data }: Props) => {
   const { mode } = useTheme();
+  const validData = data.filter(d => !isNaN(parseFloat(d.value.replace(/^</, ''))));
 
-  if (data.length === 0) {
+  if (validData.length === 0) {
     return (
       <Box
         sx={{
@@ -112,14 +113,14 @@ export const LabResultsChart = ({ data }: Props) => {
     );
   }
 
-  const latest = data[data.length - 1];
-  const latestValue = parseFloat(latest.value);
+  const latest = validData[validData.length - 1];
+  const latestValue = parseFloat(latest.value.replace(/^</, ''));
   const zone = getZone(latestValue);
   const markerPos = getMarkerPosition(latestValue);
 
   let trend: 'improving' | 'stable' | 'rising' | null = null;
-  if (data.length >= 2) {
-    const prev = parseFloat(data[data.length - 2].value);
+  if (validData.length >= 2) {
+    const prev = parseFloat(validData[validData.length - 2].value.replace(/^</, ''));
     const diff = latestValue - prev;
     if (diff < -0.001) trend = 'improving';
     else if (diff > 0.001) trend = 'rising';
@@ -127,8 +128,8 @@ export const LabResultsChart = ({ data }: Props) => {
   }
 
   // Prepare chart data
-  const xLabels = data.map(d => formatDate(d.test_date));
-  const yValues = data.map(d => parseFloat(d.value));
+  const xLabels = validData.map(d => formatDate(d.test_date));
+  const yValues = validData.map(d => parseFloat(d.value.replace(/^</, '')));
 
   return (
     <Box>

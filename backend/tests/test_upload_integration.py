@@ -1,101 +1,72 @@
-import pytest
-import sys
-import os
+"""Authenticated image-upload integration (disposable Postgres only).
+
+Rewritten from the stale unauthenticated-200 version. Needs
+TEST_DATABASE_URL (see conftest.py) to create a user and mint a token;
+Gemini is disabled so parsing uses the local fallback.
+"""
 import io
+import os
+import sys
+import uuid
 
-# Add backend to path
-sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fastapi.testclient import TestClient
-from api.main import app
-from PIL import Image
+from fastapi.testclient import TestClient  # noqa: E402
+from PIL import Image  # noqa: E402
 
-client = TestClient(app)
+from api.main import app  # noqa: E402
 
-def create_test_image(width=400, height=200, color='white'):
-    """Create a simple test image."""
-    img = Image.new('RGB', (width, height), color=color)
-    buffer = io.BytesIO()
-    img.save(buffer, format='PNG')
-    return buffer.getvalue()
+client = TestClient(app, raise_server_exceptions=False)
 
-def test_upload_image_with_empty_image():
-    image_bytes = create_test_image()
-    response = client.post(
-        "/api/upload-image",
-        files={"file": ("lab_report.png", image_bytes, "image/png")}
+
+def _image_bytes(fmt="PNG"):
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 200), "white").save(buf, format=fmt)
+    return buf.getvalue()
+
+
+def _auth_headers():
+    import database
+    from auth import create_jwt_token
+
+    user = database.create_user(
+        user_id=f"test-{uuid.uuid4()}", email=f"img-{uuid.uuid4()}@example.com", name="Img Test"
     )
-    assert response.status_code == 200
-    data = response.json()
-    assert isinstance(data, list)
-    # Empty image should return no recognized values
-    assert len(data) >= 1
-    assert data[0]["valid"] is False
+    return {"Authorization": f"Bearer {create_jwt_token(user['user_id'], user['email'], user['name'])}"}
 
-def test_upload_image_file_structure():
-    image_bytes = create_test_image()
-    response = client.post(
+
+def test_upload_image_unauthenticated_401():
+    resp = client.post("/api/upload-image", files={"file": ("lab.png", _image_bytes(), "image/png")})
+    assert resp.status_code == 401
+
+
+def test_upload_image_blank_returns_invalid_row(pg, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    resp = client.post(
         "/api/upload-image",
-        files={"file": ("test.png", image_bytes, "image/png")}
+        files={"file": ("lab_report.png", _image_bytes("PNG"), "image/png")},
+        headers=_auth_headers(),
     )
-    assert response.status_code == 200
-    data = response.json()
-    assert isinstance(data, list)
-    if data:
-        row = data[0]
-        assert "test_type" in row
-        assert "value" in row
-        assert "unit" in row
-        assert "test_date" in row
-        assert "notes" in row
-        assert "valid" in row
-        assert "error" in row
+    assert resp.status_code == 200
+    data = resp.json()
+    assert isinstance(data, list) and len(data) >= 1
+    row = data[0]
+    for field in ("test_type", "value", "unit", "test_date", "notes", "valid", "error"):
+        assert field in row
+    assert row["valid"] is False
 
-def test_upload_jpg_image():
-    # Create a JPEG image
-    img = Image.new('RGB', (400, 200), color='white')
-    buffer = io.BytesIO()
-    img.save(buffer, format='JPEG')
-    image_bytes = buffer.getvalue()
-    
-    response = client.post(
-        "/api/upload-image",
-        files={"file": ("lab_report.jpg", image_bytes, "image/jpeg")}
-    )
-    assert response.status_code == 200
-    data = response.json()
-    assert isinstance(data, list)
 
-def test_upload_multiple_image_formats():
-    formats = [
+def test_upload_image_formats(pg, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    headers = _auth_headers()
+    for filename, ctype, fmt in [
         ("test.png", "image/png", "PNG"),
         ("test.jpg", "image/jpeg", "JPEG"),
         ("test.jpeg", "image/jpeg", "JPEG"),
-    ]
-    
-    for filename, content_type, format_name in formats:
-        img = Image.new('RGB', (400, 200), color='white')
-        buffer = io.BytesIO()
-        img.save(buffer, format=format_name)
-        image_bytes = buffer.getvalue()
-        
-        response = client.post(
+    ]:
+        resp = client.post(
             "/api/upload-image",
-            files={"file": (filename, image_bytes, content_type)}
+            files={"file": (filename, _image_bytes(fmt), ctype)},
+            headers=headers,
         )
-        assert response.status_code == 200, f"Failed for {format_name}"
-
-def test_upload_image_no_external_binary():
-    """Test that upload-image works without external OCR binary."""
-    image_bytes = create_test_image()
-    response = client.post(
-        "/api/upload-image",
-        files={"file": ("test.png", image_bytes, "image/png")}
-    )
-    assert response.status_code == 200
-    data = response.json()
-    assert isinstance(data, list)
-    # Gemini Vision OCR or fallback parser handles images without local OCR binaries
-    # Empty image should return no recognized values
-    assert len(data) >= 1
-    assert data[0]["valid"] is False
+        assert resp.status_code == 200, f"failed for {fmt}: {resp.text[:200]}"

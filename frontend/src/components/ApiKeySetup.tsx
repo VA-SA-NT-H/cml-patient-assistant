@@ -6,6 +6,7 @@ import Visibility from '@mui/icons-material/Visibility';
 import VisibilityOff from '@mui/icons-material/VisibilityOff';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import { apiClient } from '../api';
+import { MedicalDisclaimer } from './MedicalDisclaimer';
 
 interface Props {
   onComplete: () => void;
@@ -160,6 +161,7 @@ export const ApiKeySetup = ({ onComplete }: Props) => {
         <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 2, textAlign: 'center', opacity: 0.6 }}>
           Your key is encrypted and stored securely. It is never shared with other users.
         </Typography>
+        <MedicalDisclaimer sx={{ display: 'block', mt: 1, textAlign: 'center', opacity: 0.7 }} />
       </Box>
     </Box>
   );

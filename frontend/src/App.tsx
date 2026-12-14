@@ -394,7 +394,11 @@ function App() {
       <Box sx={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
         {!showWaiting && !isSharing && <IncomingInviteBanner />}
         <ReadOnlyBanner />
-        {showWaiting ? (
+        {isSettings ? (
+          // Settings is account-level (API key, sign out), so it must stay
+          // reachable for no-grant supporters stuck on the waiting screen.
+          <Settings />
+        ) : showWaiting ? (
           <WaitingForInvite />
         ) : isDashboard ? (
           // Keyed by patient so a caregiver switching patients remounts the
@@ -402,8 +406,6 @@ function App() {
           <Dashboard key={activePatientId ?? 'none'} refreshKey={dashboardRefreshKey} />
         ) : isSharing ? (
           <Sharing />
-        ) : isSettings ? (
-          <Settings />
         ) : (
           <>
             {hasApiKey === false ? (
