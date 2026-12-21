@@ -3,6 +3,7 @@ import { Box, Typography, IconButton, Tooltip, Dialog, DialogTitle, DialogConten
 import AddIcon from '@mui/icons-material/Add';
 import EditIcon from '@mui/icons-material/Edit';
 import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
+import DownloadIcon from '@mui/icons-material/Download';
 import { useTheme } from '../theme/ThemeProvider';
 import { apiClient } from '../api';
 import { useCanEdit } from '../hooks/useCanEdit';
@@ -91,6 +92,19 @@ export const LabSummaryTable = ({ onRefresh, data }: Props) => {
   const [deleteResults, setDeleteResults] = useState<Record<string, { id: number }>>({});
   const [deleting, setDeleting] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [downloadingCsv, setDownloadingCsv] = useState(false);
+
+  const handleDownloadCsv = async () => {
+    setDownloadingCsv(true);
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      await apiClient.downloadFile('/api/reports/lab-results.csv', `lab-results-${today}.csv`);
+    } catch (err) {
+      console.error('Failed to download CSV:', err);
+    } finally {
+      setDownloadingCsv(false);
+    }
+  };
 
   const handleEdit = (date: string, results: Record<string, { id: number; value: string; unit: string }>) => {
     setSelectedDate(date);
@@ -205,16 +219,22 @@ export const LabSummaryTable = ({ onRefresh, data }: Props) => {
 
   return (
     <Box>
-      <Typography
-        variant="h6"
-        sx={{
-          fontFamily: '"Space Grotesk", sans-serif',
-          fontWeight: 600,
-          mb: 1.5,
-        }}
-      >
-        Lab results overview
-      </Typography>
+      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1.5 }}>
+        <Typography
+          variant="h6"
+          sx={{
+            fontFamily: '"Space Grotesk", sans-serif',
+            fontWeight: 600,
+          }}
+        >
+          Lab results overview
+        </Typography>
+        <Tooltip title="Download CSV">
+          <IconButton size="small" onClick={handleDownloadCsv} disabled={downloadingCsv} aria-label="Download lab results as CSV">
+            {downloadingCsv ? <CircularProgress size={16} /> : <DownloadIcon fontSize="small" />}
+          </IconButton>
+        </Tooltip>
+      </Box>
       <Box sx={{ overflowX: 'auto' }}>
         <Box
           component="table"

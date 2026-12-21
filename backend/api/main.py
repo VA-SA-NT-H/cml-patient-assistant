@@ -19,6 +19,8 @@ from api.routes import router
 from api.lab_routes import router as lab_router
 from api.auth_routes import router as auth_router
 from api.access_routes import router as access_router
+from api.report_routes import router as report_router
+from api.supporter_chat_routes import router as supporter_chat_router
 from api.websocket import chat_websocket
 from database import init_db
 
@@ -179,6 +181,8 @@ app.include_router(router)
 app.include_router(lab_router)
 app.include_router(auth_router)
 app.include_router(access_router)
+app.include_router(report_router)
+app.include_router(supporter_chat_router)
 
 # Serve frontend static files
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -288,6 +292,62 @@ async def websocket_endpoint(websocket: WebSocket, token: str = None,
         email = (user.get("email") if user else "") or ""
 
     await chat_websocket(websocket, user_id, email, patient_id)
+
+
+async def _resolve_ws_identity(websocket: WebSocket, token: str = None, ticket: str = None):
+    """Resolve (user_id, email) from ticket > legacy token > cookie.
+
+    Mirrors the /ws/chat resolution so both endpoints share one credential
+    policy (the existing endpoint keeps its inline copy untouched).
+    """
+    user_id = None
+    email = ""
+    if ticket:
+        from auth import verify_ws_ticket
+
+        user_id = verify_ws_ticket(ticket)
+    elif token:
+        from auth import verify_jwt_token
+
+        payload = verify_jwt_token(token)
+        if payload and payload.get("sub"):
+            user_id = payload.get("sub")
+            email = (payload.get("email") or "").strip().lower()
+    else:
+        cookie_token = websocket.cookies.get("auth_token")
+        if cookie_token:
+            from auth import verify_jwt_token
+
+            payload = verify_jwt_token(cookie_token)
+            if payload and payload.get("sub"):
+                user_id = payload.get("sub")
+                email = (payload.get("email") or "").strip().lower()
+    if user_id and not email:
+        from database import get_user_by_id
+
+        user = get_user_by_id(user_id)
+        email = (user.get("email") if user else "") or ""
+    return user_id, email
+
+
+@app.websocket("/ws/supporter-chat")
+async def supporter_websocket_endpoint(websocket: WebSocket, token: str = None,
+                                       ticket: str = None, patient_id: str = None,
+                                       grant_id: int = None):
+    """Patient<->supporter direct chat (separate from the AI /ws/chat loop)."""
+    _ws_origin = websocket.headers.get("origin")
+    if _ws_origin and _ws_origin.rstrip("/") not in ALLOWED_ORIGINS:
+        await websocket.close(code=4403, reason="Forbidden origin")
+        return
+
+    user_id, email = await _resolve_ws_identity(websocket, token=token, ticket=ticket)
+    if not user_id:
+        await websocket.close(code=4001, reason="Missing credentials")
+        return
+
+    from api.supporter_websocket import supporter_chat_websocket
+
+    await supporter_chat_websocket(websocket, user_id, email, patient_id, grant_id)
 
 
 @app.on_event("startup")

@@ -23,6 +23,7 @@ import {
   CircularProgress,
   Menu,
   MenuItem,
+  Badge,
 } from '@mui/material';
 import MenuIcon from '@mui/icons-material/Menu';
 import AddIcon from '@mui/icons-material/Add';
@@ -37,6 +38,7 @@ import ArrowDropDownIcon from '@mui/icons-material/ArrowDropDown';
 
 import SettingsIcon from '@mui/icons-material/Settings';
 import ShareIcon from '@mui/icons-material/Share';
+import ForumIcon from '@mui/icons-material/Forum';
 import { ThemeToggle } from './ThemeToggle';
 import { useAuth } from '../context/AuthContext';
 import { useReadOnly } from '../hooks/useReadOnly';
@@ -58,9 +60,12 @@ interface SidebarProps {
   onNavigateDashboard: () => void;
   onNavigateSettings: () => void;
   onNavigateSharing: () => void;
+  onNavigateMessages: () => void;
   isDashboard: boolean;
   isSettings: boolean;
   isSharing: boolean;
+  isMessages: boolean;
+  unreadMessages?: number;
   open: boolean;
   onToggle: () => void;
 }
@@ -77,9 +82,12 @@ export const Sidebar = ({
   onNavigateDashboard,
   onNavigateSettings,
   onNavigateSharing,
+  onNavigateMessages,
   isDashboard,
   isSettings,
   isSharing,
+  isMessages,
+  unreadMessages = 0,
   open,
   onToggle,
 }: SidebarProps) => {
@@ -117,6 +125,11 @@ export const Sidebar = ({
 
   const handleNavigateSharing = () => {
     onNavigateSharing();
+    if (isMobile) setMobileOpen(false);
+  };
+
+  const handleNavigateMessages = () => {
+    onNavigateMessages();
     if (isMobile) setMobileOpen(false);
   };
 
@@ -292,6 +305,37 @@ export const Sidebar = ({
           }}
         >
           Sharing
+        </Button>
+        <Button
+          fullWidth
+          variant={isMessages ? 'contained' : 'outlined'}
+          startIcon={
+            <Badge badgeContent={unreadMessages} color="error" invisible={unreadMessages === 0}>
+              <ForumIcon />
+            </Badge>
+          }
+          onClick={handleNavigateMessages}
+          sx={{
+            py: 1.25,
+            fontSize: '0.85rem',
+            ...(isMessages
+              ? {
+                  background: (theme) =>
+                    theme.palette.mode === 'dark'
+                      ? 'rgba(42, 157, 143, 0.20)'
+                      : 'rgba(42, 157, 143, 0.12)',
+                  boxShadow: '0 4px 12px rgba(42, 157, 143, 0.20)',
+                  '&:hover': {
+                    background: (theme) =>
+                      theme.palette.mode === 'dark'
+                        ? 'rgba(42, 157, 143, 0.28)'
+                        : 'rgba(42, 157, 143, 0.18)',
+                  },
+                }
+              : {}),
+          }}
+        >
+          Messages
         </Button>
       </Box>
 

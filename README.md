@@ -52,6 +52,8 @@ The dashboard visualizes BCR-ABL1 trends, CBC panels, treatment history, and mil
 | **Clinical warnings** | Rising BCR-ABL1, loss of MMR/CCyR, severe cytopenias, stale data |
 | **Treatment timeline** | Visual history of TKI medications |
 | **Checkup records** | Doctor visits, medications bought, costs, and next appointment countdown |
+| **Downloads** | Full report PDF (lab overview, treatments, checkups) + lab-results CSV export — also available to read-only supporters |
+| **Supporter chat** | Real-time 1:1 messaging between patient and each granted supporter, with online presence, typing indicators, and seen receipts |
 
 ### Security
 
@@ -222,6 +224,11 @@ cml-patient-assistant/
 | `GET` | `/api/dashboard/full` | Aggregate all dashboard data |
 | `GET` | `/api/milestones` | List milestones |
 | `GET` | `/api/checkup-records` | List checkup records |
+| `GET` | `/api/reports/full.pdf` | Download patient report PDF (lab overview → treatments → checkups) |
+| `GET` | `/api/reports/lab-results.csv` | Download lab results overview as CSV |
+| `GET` | `/api/supporter-messages/threads` | List patient↔supporter chat threads with unread counts |
+| `GET` | `/api/supporter-messages/{grant_id}` | Get one thread's messages (`?after_id=` for reconnect replay) |
+| `POST` | `/api/supporter-messages/{grant_id}/read` | Mark counterpart's messages as read |
 | `GET` | `/api/settings/has-key` | Check if API key is configured |
 | `POST` | `/api/settings/validate-key` | Validate a Gemini API key |
 | `POST` | `/api/upload-csv` | Parse CSV lab report |
@@ -247,6 +254,8 @@ Server → Client:
 {"type": "token", "content": "commonly causes..."}
 {"type": "complete", "full_response": "Imatinib commonly causes..."}
 ```
+
+Patient↔supporter chat uses `ws://localhost:8000/ws/supporter-chat?ticket=<ticket>&patient_id=<id>&grant_id=<id>` (same ticket flow). Frames: `{"type":"send","content":"...","temp_id":"..."}` → persisted first, then `ack` to the sender and `message` to the counterpart; plus `presence`, `typing`, and `read` events. Revoking a grant cuts the live chat immediately.
 
 ## Medical reference
 

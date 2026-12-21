@@ -3,6 +3,7 @@ import { Box, Typography, Card, CardContent, Chip, Button, CircularProgress, Ico
 import AddIcon from '@mui/icons-material/Add';
 import UploadFileIcon from '@mui/icons-material/UploadFile';
 import RefreshIcon from '@mui/icons-material/Refresh';
+import DownloadIcon from '@mui/icons-material/Download';
 import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
 import TrendingDownIcon from '@mui/icons-material/TrendingDown';
 import TrendingUpIcon from '@mui/icons-material/TrendingUp';
@@ -60,6 +61,8 @@ export const Dashboard = ({ refreshKey = 0 }: DashboardProps) => {
   const [confirmDialogOpen, setConfirmDialogOpen] = useState(false);
   const [confirmText, setConfirmText] = useState('');
   const [resetting, setResetting] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState('');
   const { mode } = useTheme();
   const readOnly = !useCanEdit();
   // Reset is patient-only: never available while viewing another patient's
@@ -95,6 +98,19 @@ export const Dashboard = ({ refreshKey = 0 }: DashboardProps) => {
   useEffect(() => {
     fetchDashboard();
   }, [fetchDashboard, refreshKey]);
+
+  const handleDownloadReport = async () => {
+    setDownloading(true);
+    setDownloadError('');
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      await apiClient.downloadFile('/api/reports/full.pdf', `cml-report-${today}.pdf`);
+    } catch {
+      setDownloadError('Could not generate the report. Please try again.');
+    } finally {
+      setDownloading(false);
+    }
+  };
 
   const handleReset = async () => {
     try {
@@ -256,7 +272,22 @@ export const Dashboard = ({ refreshKey = 0 }: DashboardProps) => {
               </Button>
             </span>
           </Tooltip>
+          {/* Download stays enabled in read-only mode: exporting is not editing */}
+          <Button
+            variant="outlined"
+            size="small"
+            startIcon={downloading ? <CircularProgress size={14} /> : <DownloadIcon sx={{ fontSize: 16 }} />}
+            onClick={handleDownloadReport}
+            disabled={downloading}
+          >
+            {downloading ? 'Preparing…' : 'Download report'}
+          </Button>
         </Box>
+        {downloadError && (
+          <Typography variant="caption" color="error" sx={{ display: 'block', mt: 0.75 }}>
+            {downloadError}
+          </Typography>
+        )}
       </Box>
 
       {/* ── Warnings ── */}

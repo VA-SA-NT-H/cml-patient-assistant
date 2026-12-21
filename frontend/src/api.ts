@@ -154,12 +154,63 @@ class ApiClient {
     return response.json();
   }
 
+  /** Download a generated file (PDF/CSV) via a credentialed blob fetch. */
+  async downloadFile(path: string, filename: string): Promise<void> {
+    const response = await this.request(path);
+    if (!response.ok) {
+      throw new Error(`Download failed (${response.status})`);
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
   /** Build a full URL for raw fetch callers, scoped to the active patient. */
   scopeUrl(path: string): string {
     if (!this.activePatientId || path.includes('patient_id=')) {
       return `${API_BASE}${path}`;
     }
     return `${API_BASE}${path}${path.includes('?') ? '&' : '?'}patient_id=${this.activePatientId}`;
+  }
+
+  // Patient <-> supporter direct chat
+  async getSupporterThreads() {
+    const response = await this.get('/api/supporter-messages/threads');
+    return response.json();
+  }
+
+  async getSupporterMessages(grantId: number, afterId?: number) {
+    const qs = afterId ? `?after_id=${afterId}` : '';
+    const response = await this.get(`/api/supporter-messages/${grantId}${qs}`);
+    return response.json();
+  }
+
+  async markSupporterRead(grantId: number) {
+    return this.post(`/api/supporter-messages/${grantId}/read`);
+  }
+
+  /** WS URL for supporter chat (ticket-preferred, mirroring getWsUrl). */
+  async getSupporterWsUrl(patientId: string | null, grantId: number): Promise<string> {
+    const wsBase = API_BASE.replace('http', 'ws');
+    const params = new URLSearchParams();
+    if (patientId) params.set('patient_id', patientId);
+    params.set('grant_id', String(grantId));
+    const ticket = await this.getWsTicket();
+    if (ticket) {
+      params.set('ticket', ticket);
+      return `${wsBase}/ws/supporter-chat?${params.toString()}`;
+    }
+    if (this.token) {
+      params.set('token', this.token);
+      return `${wsBase}/ws/supporter-chat?${params.toString()}`;
+    }
+    return `${wsBase}/ws/supporter-chat?${params.toString()}`;
   }
 
   /** Fetch a short-lived WS ticket from the backend (cookie-authenticated). */

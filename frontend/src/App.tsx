@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Box, Typography, CircularProgress, Chip, IconButton, Tooltip } from '@mui/material';
 import LocalHospitalIcon from '@mui/icons-material/LocalHospital';
@@ -11,6 +11,7 @@ import { ChatInput } from './components/ChatInput';
 import { Dashboard } from './pages/Dashboard';
 import { Settings } from './pages/Settings';
 import { Sharing } from './pages/Sharing';
+import { Messages } from './pages/Messages';
 import { IncomingInviteBanner } from './components/IncomingInviteBanner';
 import { WaitingForInvite } from './components/WaitingForInvite';
 import { ReadOnlyBanner } from './components/ReadOnlyBanner';
@@ -92,6 +93,7 @@ function App() {
   const isDashboard = location.pathname === '/dashboard';
   const isSettings = location.pathname === '/settings';
   const isSharing = location.pathname === '/sharing';
+  const isMessages = location.pathname === '/messages';
   const { token, intent, grants, grantsLoaded, activePatientId } = useAuth();
   // Supporter accounts with no active grants land on the waiting screen
   // instead of an empty patient dashboard.
@@ -103,6 +105,27 @@ function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [dashboardRefreshKey] = useState(0);
   const [hasApiKey, setHasApiKey] = useState<boolean | null>(null);
+  const [unreadMessages, setUnreadMessages] = useState(0);
+
+  // Unread supporter-chat badge: light poll of the thread list (presence and
+  // typing are live only while the Messages page itself is open).
+  const loadUnread = useCallback(async () => {
+    try {
+      const threads = await apiClient.getSupporterThreads();
+      if (Array.isArray(threads)) {
+        setUnreadMessages(threads.reduce((sum, t) => sum + (t.unread_count || 0), 0));
+      }
+    } catch {
+      // Badge is best-effort; a failed poll keeps the previous count.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (showWaiting) return;
+    loadUnread();
+    const id = setInterval(loadUnread, 30000);
+    return () => clearInterval(id);
+  }, [loadUnread, showWaiting, location.pathname]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -363,9 +386,12 @@ function App() {
         onNavigateDashboard={() => navigate('/dashboard')}
         onNavigateSettings={() => navigate('/settings')}
         onNavigateSharing={() => navigate('/sharing')}
+        onNavigateMessages={() => navigate('/messages')}
         isDashboard={isDashboard}
         isSettings={isSettings}
         isSharing={isSharing}
+        isMessages={isMessages}
+        unreadMessages={unreadMessages}
         open={sidebarOpen}
         onToggle={() => setSidebarOpen(prev => !prev)}
       />
@@ -398,6 +424,10 @@ function App() {
           // Settings is account-level (API key, sign out), so it must stay
           // reachable for no-grant supporters stuck on the waiting screen.
           <Settings />
+        ) : isMessages ? (
+          // Keyed by patient so a supporter switching patients remounts with
+          // the correct thread selected.
+          <Messages key={activePatientId ?? 'none'} />
         ) : showWaiting ? (
           <WaitingForInvite />
         ) : isDashboard ? (

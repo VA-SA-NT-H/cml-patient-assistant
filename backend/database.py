@@ -352,6 +352,119 @@ def touch_grant(grant_id: int, field: str) -> None:
     conn.close()
 
 
+# ---------------------------------------------------------------------------
+# Patient <-> supporter direct messages (one thread per access grant)
+# ---------------------------------------------------------------------------
+
+def _supporter_message_dict(row) -> dict:
+    """Serialize a supporter_messages row: decrypt content, ISO timestamps."""
+    m = dict(row)
+    m["content"] = decrypt_maybe(m.get("content"))
+    for field in ("created_at", "read_at"):
+        value = m.get(field)
+        if hasattr(value, "isoformat"):
+            m[field] = value.isoformat()
+    return m
+
+
+def create_supporter_message(grant_id: int, patient_id: str, caregiver_user_id: str,
+                               sender_user_id: str, sender_role: str, content: str) -> dict:
+    """Persist one direct message (encrypted at rest) and return it decrypted."""
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cursor.execute(
+        """
+        INSERT INTO supporter_messages
+            (grant_id, patient_id, caregiver_user_id, sender_user_id, sender_role, content)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        RETURNING *
+        """,
+        (grant_id, patient_id, caregiver_user_id, sender_user_id, sender_role,
+         encrypt_value(content)),
+    )
+    row = cursor.fetchone()
+    conn.commit()
+    conn.close()
+    return _supporter_message_dict(row)
+
+
+def list_supporter_messages(grant_id: int, after_id: int = None, limit: int = 100) -> list:
+    """Messages for one grant thread, ascending by id (decrypted)."""
+    limit = max(1, min(int(limit or 100), 500))
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    if after_id:
+        cursor.execute(
+            "SELECT * FROM supporter_messages WHERE grant_id = %s AND id > %s ORDER BY id ASC LIMIT %s",
+            (grant_id, after_id, limit),
+        )
+    else:
+        cursor.execute(
+            "SELECT * FROM supporter_messages WHERE grant_id = %s ORDER BY id ASC LIMIT %s",
+            (grant_id, limit),
+        )
+    rows = cursor.fetchall()
+    conn.close()
+    return [_supporter_message_dict(r) for r in rows]
+
+
+def mark_supporter_messages_read(grant_id: int, reader_user_id: str) -> int:
+    """Mark the counterpart's messages in this thread as read. Returns count."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        UPDATE supporter_messages SET read_at = NOW()
+        WHERE grant_id = %s AND sender_user_id <> %s AND read_at IS NULL
+        """,
+        (grant_id, reader_user_id),
+    )
+    updated = cursor.rowcount
+    conn.commit()
+    conn.close()
+    return updated
+
+
+def get_supporter_threads(user_id: str) -> list:
+    """Accepted-grant threads for a user (patient or supporter side).
+
+    Each row: grant/counterpart identity, decrypted last message + time,
+    and unread count (counterpart messages with read_at IS NULL).
+    """
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cursor.execute(
+        """
+        SELECT g.id AS grant_id, g.patient_id, g.caregiver_user_id,
+            CASE WHEN g.patient_id = %s THEN g.caregiver_user_id ELSE g.patient_id END AS counterpart_user_id,
+            cu.name AS counterpart_name, cu.picture_url AS counterpart_picture_url,
+            cu.email AS counterpart_email,
+            lm.content AS last_message_encrypted, lm.created_at AS last_at, lm.id AS last_message_id,
+            (SELECT COUNT(*) FROM supporter_messages um
+             WHERE um.grant_id = g.id AND um.sender_user_id <> %s AND um.read_at IS NULL) AS unread_count
+        FROM access_grants g
+        JOIN users cu ON cu.user_id = CASE WHEN g.patient_id = %s THEN g.caregiver_user_id ELSE g.patient_id END
+        LEFT JOIN LATERAL (
+            SELECT * FROM supporter_messages m WHERE m.grant_id = g.id ORDER BY m.id DESC LIMIT 1
+        ) lm ON TRUE
+        WHERE g.status = 'accepted' AND (g.patient_id = %s OR g.caregiver_user_id = %s)
+        ORDER BY COALESCE(lm.created_at, g.created_at) DESC
+        """,
+        (user_id, user_id, user_id, user_id, user_id),
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    threads = []
+    for r in rows:
+        t = dict(r)
+        t["last_message"] = decrypt_maybe(t.pop("last_message_encrypted", None))
+        if hasattr(t.get("last_at"), "isoformat"):
+            t["last_at"] = t["last_at"].isoformat()
+        t["unread_count"] = int(t.get("unread_count") or 0)
+        threads.append(t)
+    return threads
+
+
 def revoke_token(jti: str, expires_at) -> None:
     """Revoke a JWT by its jti until its natural expiry (idempotent)."""
     if not jti:
@@ -562,6 +675,21 @@ def init_db():
             )
         ''')
 
+        # Direct patient <-> supporter messages, one thread per access grant.
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS supporter_messages (
+                id SERIAL PRIMARY KEY,
+                grant_id INTEGER NOT NULL REFERENCES access_grants(id),
+                patient_id TEXT NOT NULL,
+                caregiver_user_id TEXT NOT NULL,
+                sender_user_id TEXT NOT NULL,
+                sender_role TEXT NOT NULL CHECK (sender_role IN ('patient','supporter')),
+                content TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                read_at TIMESTAMPTZ
+            )
+        ''')
+
         cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'patient'")
         cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS login_intent TEXT NOT NULL DEFAULT 'patient'")
         # Grant access level: 'viewer' (read-only) or 'editor' (may edit records)
@@ -583,6 +711,8 @@ def init_db():
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_checkup_reminders_user_id ON checkup_reminders(user_id)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_access_grants_caregiver_email ON access_grants(caregiver_email)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_access_grants_patient_id ON access_grants(patient_id)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_supporter_messages_grant ON supporter_messages(grant_id, id)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_supporter_messages_sender ON supporter_messages(sender_user_id)')
 
         conn.commit()
         conn.close()
@@ -908,6 +1038,11 @@ def delete_all_lab_data(user_id: str = None):
     cursor.execute("SELECT email FROM users WHERE user_id = %s", (user_id,))
     row = cursor.fetchone()
     email = row[0] if row else None
+    # supporter_messages FK-references access_grants: delete them first.
+    cursor.execute(
+        "DELETE FROM supporter_messages WHERE patient_id = %s OR caregiver_user_id = %s OR sender_user_id = %s",
+        (user_id, user_id, user_id),
+    )
     cursor.execute("DELETE FROM access_grants WHERE patient_id = %s", (user_id,))
     if email:
         cursor.execute("DELETE FROM access_grants WHERE caregiver_email = %s", (email,))
@@ -935,6 +1070,11 @@ def delete_account(user_id: str):
     cursor.execute("SELECT email FROM users WHERE user_id = %s", (user_id,))
     row = cursor.fetchone()
     email = row[0] if row else None
+    # supporter_messages FK-references access_grants: delete them first.
+    cursor.execute(
+        "DELETE FROM supporter_messages WHERE patient_id = %s OR caregiver_user_id = %s OR sender_user_id = %s",
+        (user_id, user_id, user_id),
+    )
     cursor.execute("DELETE FROM access_grants WHERE patient_id = %s", (user_id,))
     if email:
         cursor.execute("DELETE FROM access_grants WHERE caregiver_email = %s", (email,))
