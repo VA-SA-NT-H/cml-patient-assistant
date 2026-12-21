@@ -4,6 +4,7 @@ import logging
 import sys
 import os
 import asyncio
+import re
 
 # Add backend to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
@@ -20,6 +21,9 @@ logger = logging.getLogger(__name__)
 # Frame hygiene limits (DoS / abuse guards on the chat socket)
 MAX_FRAME_CHARS = 20_000      # raw inbound JSON frame
 MAX_CHAT_CHARS = 4_000        # user chat message text
+MAX_HISTORY_MESSAGES = 10     # conversation turns resent per request
+MAX_INPUT_TOKENS = 12_000     # pre-flight budget guard (~chars/4); well under
+                              # per-minute free-tier input-token caps per model
 
 SYSTEM_INSTRUCTION = """
 You are a specialized CML medical information assistant. You help patients understand their Chronic Myeloid Leukemia (CML) diagnosis, lab results, treatment options, and how to live well while on TKI therapy.
@@ -314,6 +318,98 @@ def get_patient_lab_data(test_type: str = None, date_range: str = None, user_id:
     }
 
 
+def estimate_tokens(text: str) -> int:
+    """Rough input-token estimate (~4 chars/token) for the budget guard."""
+    return len(text) // 4 if text else 0
+
+
+def parse_retry_delay(error_str: str, default: float = 15.0) -> float:
+    """Extract Google's suggested retry delay (seconds) from a 429 error."""
+    m = re.search(r"retryDelay[^0-9]*([0-9]+(?:\.[0-9]+)?)s", error_str or "")
+    if m:
+        return float(m.group(1))
+    m = re.search(r"retry in ([0-9]+(?:\.[0-9]+)?)s", error_str or "")
+    if m:
+        return float(m.group(1))
+    return float(default)
+
+
+def _trim_lab_row(row: dict) -> dict:
+    return {
+        "test_date": str(row.get("test_date") or ""),
+        "value": row.get("value"),
+        "unit": row.get("unit"),
+    }
+
+
+def _trunc(value, limit: int = 200):
+    s = "" if value is None else str(value)
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+def summarize_patient_data(data: dict, recent_per_type: int = 2) -> dict:
+    """Compact patient context for the prompt.
+
+    The full lab history (hundreds of verbose rows) is collapsed per test
+    type to: count, first result, latest result, the `recent_per_type`
+    results before it (trend), and numeric min/max. Deterministic warnings
+    and milestones are computed on the FULL history by get_patient_lab_data
+    and pass through unchanged, so long-range safety signals are preserved
+    without resending every row on every message.
+    """
+    from lab_values import parse_lab_numeric
+
+    groups: dict[str, list] = {}
+    for row in data.get("lab_results", []):
+        groups.setdefault(row.get("test_type"), []).append(row)
+
+    lab_summary = []
+    for test_type, rows in groups.items():
+        rows = sorted(rows, key=lambda r: str(r.get("test_date") or ""))
+        entry = {
+            "test_type": test_type,
+            "count": len(rows),
+            "latest": _trim_lab_row(rows[-1]),
+            "previous": [_trim_lab_row(r) for r in rows[-(recent_per_type + 1):-1]]
+            if recent_per_type > 0 else [],
+        }
+        if len(rows) > recent_per_type + 1:
+            entry["first"] = _trim_lab_row(rows[0])
+        numeric = [(parse_lab_numeric(r.get("value")), r) for r in rows]
+        numeric = [(n, r) for n, r in numeric if n is not None]
+        if numeric:
+            entry["min_value"] = _trim_lab_row(min(numeric, key=lambda x: x[0])[1])
+            entry["max_value"] = _trim_lab_row(max(numeric, key=lambda x: x[0])[1])
+        lab_summary.append(entry)
+
+    treatments = [
+        {
+            "drug_name": t.get("drug_name"),
+            "dosage_mg": t.get("dosage_mg"),
+            "start_date": t.get("start_date"),
+            "end_date": t.get("end_date"),
+            "reason_for_change": _trunc(t.get("reason_for_change"), 100) or None,
+        }
+        for t in data.get("treatments", [])[-20:]
+    ]
+    checkups = [
+        {
+            "checkup_date": c.get("checkup_date"),
+            "doctor_advice": _trunc(c.get("doctor_advice")),
+            "medications_bought": _trunc(c.get("medications_bought")),
+            "medication_cost": c.get("medication_cost"),
+        }
+        for c in data.get("checkup_records", [])[:3]
+    ]
+    return {
+        "lab_summary": lab_summary,
+        "treatments": treatments,
+        "milestones": data.get("milestones", []),
+        "warnings": data.get("warnings", []),
+        "checkup_records": checkups,
+    }
+
+
 def parse_ai_response(full_response: str) -> dict:
     """Parse the AI's JSON response into blocks for the frontend.
     
@@ -445,7 +541,10 @@ async def chat_websocket(websocket: WebSocket, user_id: str, email: str,
                 # Build conversation history from database
                 contents = []
                 if session_id:
-                    history = get_session_messages(session_id)
+                    history = get_session_messages(session_id)[-MAX_HISTORY_MESSAGES:]
+                    # Slicing may cut mid-exchange; contents must start with user
+                    while history and history[0]["role"] != "user":
+                        history.pop(0)
                     for msg in history:
                         role = "user" if msg["role"] == "user" else "model"
                         contents.append(types.Content(
@@ -470,35 +569,73 @@ async def chat_websocket(websocket: WebSocket, user_id: str, email: str,
                 decrypted_key = decrypt_maybe(api_key)
                 client = genai.Client(api_key=decrypted_key)
                 
-                # Always fetch patient data and inject into context
-                # (effective_patient_id: self, or the granted patient for caregivers)
+                # Always fetch patient data and inject a COMPACT summary into
+                # context (effective_patient_id: self, or the granted patient
+                # for caregivers). Full history stays server-side for the
+                # deterministic warnings/milestones; sending every raw lab
+                # row per message blew the free-tier input-token quota.
                 patient_data = get_patient_lab_data(user_id=effective_patient_id)
                 knowledge_base = get_cml_knowledge_base()
-                patient_context = f"\n\n[CML KNOWLEDGE BASE]\n{knowledge_base}\n\n[PATIENT DATA - Always use this when answering questions about lab results, treatment progress, or milestones]\nLab Results: {json.dumps(patient_data['lab_results'], default=str)}\nTreatments: {json.dumps(patient_data['treatments'], default=str)}\nMilestones (ever achieved; lost=true means previously achieved but the latest result is now above that threshold): {json.dumps(patient_data['milestones'], default=str)}\nComputed Warnings (deterministic system checks on the full history): {json.dumps(patient_data['warnings'], default=str)}\nCheckup Records: {json.dumps(patient_data['checkup_records'], default=str)}"
 
-                if effective_patient_id != user_id:
-                    from database import get_user_by_id
-                    patient_user = get_user_by_id(effective_patient_id) or {}
-                    patient_name = patient_user.get("name") or "the patient"
-                    patient_context += (
-                        f"\n\n[CAREGIVER VIEW] This conversation is with a caregiver who has "
-                        f"read-only access to {patient_name}'s records. The lab data above belongs "
-                        f"to {patient_name}, not to the person asking. Address the caregiver, make "
-                        f"clear the data is {patient_name}'s, remind them to keep their login secure "
-                        f"and not share their account, and keep every response informational and "
-                        f"non-diagnostic (never a diagnosis or a directive to change treatment)."
-                    )
-                
+                def build_patient_context(summary: dict) -> str:
+                    ctx = f"\n\n[CML KNOWLEDGE BASE]\n{knowledge_base}\n\n[PATIENT DATA - Always use this when answering questions about lab results, treatment progress, or milestones]\nLab Summary (per test type: count, latest, previous results for trend, first, min/max): {json.dumps(summary['lab_summary'], default=str)}\nTreatments: {json.dumps(summary['treatments'], default=str)}\nMilestones (ever achieved; lost=true means previously achieved but the latest result is now above that threshold): {json.dumps(summary['milestones'], default=str)}\nComputed Warnings (deterministic system checks on the full history): {json.dumps(summary['warnings'], default=str)}\nCheckup Records: {json.dumps(summary['checkup_records'], default=str)}"
+                    if effective_patient_id != user_id:
+                        from database import get_user_by_id
+                        patient_user = get_user_by_id(effective_patient_id) or {}
+                        patient_name = patient_user.get("name") or "the patient"
+                        ctx += (
+                            f"\n\n[CAREGIVER VIEW] This conversation is with a caregiver who has "
+                            f"read-only access to {patient_name}'s records. The lab data above belongs "
+                            f"to {patient_name}, not to the person asking. Address the caregiver, make "
+                            f"clear the data is {patient_name}'s, remind them to keep their login secure "
+                            f"and not share their account, and keep every response informational and "
+                            f"non-diagnostic (never a diagnosis or a directive to change treatment)."
+                        )
+                    return ctx
+
+                def prompt_tokens(sys_text: str, msgs) -> int:
+                    total = estimate_tokens(sys_text)
+                    for c in msgs:
+                        for p in (c.parts or []):
+                            total += estimate_tokens(getattr(p, "text", "") or "")
+                    return total
+
+                summary = summarize_patient_data(patient_data)
+                patient_context = build_patient_context(summary)
+                system_text = SYSTEM_INSTRUCTION + patient_context
+
+                # Pre-flight budget guard: trim harder, then refuse gracefully
+                # rather than burning a doomed request against the quota.
+                if prompt_tokens(system_text, contents) > MAX_INPUT_TOKENS:
+                    summary = summarize_patient_data(patient_data, recent_per_type=0)
+                    patient_context = build_patient_context(summary)
+                    system_text = SYSTEM_INSTRUCTION + patient_context
+                    trimmed = contents[-4:]
+                    while trimmed and trimmed[0].role != "user":
+                        trimmed.pop(0)
+                    if trimmed:
+                        contents = trimmed
+                if prompt_tokens(system_text, contents) > MAX_INPUT_TOKENS:
+                    await websocket.send_json({
+                        "type": "error",
+                        "content": "This conversation has grown too large for the AI quota. Please start a new chat.",
+                    })
+                    continue
+
                 # Process with Gemini
                 config = types.GenerateContentConfig(
-                    system_instruction=SYSTEM_INSTRUCTION + patient_context,
+                    system_instruction=system_text,
                 )
                 
                 # Send thinking status
                 await websocket.send_json({"type": "status", "content": "Thinking..."})
                 
                 # Stream response directly (no tool calls)
-                max_retries = 3
+                # One retry max, honoring Google's retryDelay: retrying after
+                # 2s/4s inside the same exhausted minute just burns quota.
+                max_retries = 2
+                full_response = ""
+                rate_limited = False
                 for attempt in range(max_retries):
                     try:
                         response_stream = client.models.generate_content_stream(
@@ -521,14 +658,26 @@ async def chat_websocket(websocket: WebSocket, user_id: str, email: str,
                         error_str = str(stream_error)
                         if "429" in error_str or "RESOURCE_EXHAUSTED" in error_str:
                             if attempt < max_retries - 1:
-                                wait_time = (2 ** attempt) * 2  # 2s, 4s
+                                wait_time = min(
+                                    parse_retry_delay(error_str, default=(2 ** attempt) * 2),
+                                    60.0,
+                                )
                                 await websocket.send_json({
                                     "type": "status",
-                                    "content": f"Rate limited, retrying in {wait_time}s..."
+                                    "content": f"Rate limited, retrying in {wait_time:.0f}s..."
                                 })
                                 await asyncio.sleep(wait_time)
                                 continue
+                            rate_limited = True
+                            break
                         raise  # re-raise non-rate-limit errors
+
+                if rate_limited:
+                    await websocket.send_json({
+                        "type": "error",
+                        "content": "The AI service is busy right now (free-tier quota reached). Please wait a minute and try again, or start a new chat.",
+                    })
+                    continue
                 
                 # Parse the JSON response into blocks
                 parsed = parse_ai_response(full_response)

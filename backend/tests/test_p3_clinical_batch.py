@@ -88,3 +88,51 @@ def test_upload_date_before_match_and_eu_format():
     plt_pos = text.index("Platelets")
     assert _date_before_match(text, wbc_pos) == "2024-01-15"
     assert _date_before_match(text, plt_pos) == "2024-03-20"
+
+
+def test_summarize_patient_data_compacts_full_history():
+    import json
+    from api.websocket import summarize_patient_data
+
+    labs = []
+    for i in range(319):
+        labs.append({
+            "id": 10000 + i, "test_type": "bcr_abl1" if i % 3 else "cbc_wbc",
+            "value": "0.05", "unit": "%", "reference_range": "<=0.1",
+            "test_date": _d(319 - i), "notes": "n" * 50,
+            "created_at": "2026-01-01 10:00",
+        })
+    data = {
+        "lab_results": labs, "treatments": [], "milestones": [],
+        "warnings": [{"condition": "x"}], "checkup_records": [],
+    }
+    summary = summarize_patient_data(data)
+    blob = json.dumps(summary, default=str)
+    # 319 raw rows (~57k chars) must collapse to a small summary
+    assert len(blob) < 8000, len(blob)
+    assert "created_at" not in blob
+    total = sum(g["count"] for g in summary["lab_summary"])
+    assert total == 319
+    bcr = next(g for g in summary["lab_summary"] if g["test_type"] == "bcr_abl1")
+    assert bcr["latest"]["value"] == "0.05"
+    assert bcr["previous"], "trend context (previous values) must be kept"
+
+
+def test_estimate_tokens_and_retry_delay_parsing():
+    from api.websocket import estimate_tokens, parse_retry_delay
+
+    assert estimate_tokens("abcd" * 25) == 25
+    assert parse_retry_delay("retryDelay': '14s'") == 14.0
+    assert parse_retry_delay("Please retry in 7.5s") == 7.5
+    assert parse_retry_delay("no delay here", default=3.0) == 3.0
+
+
+def test_chat_model_is_not_gemma_by_default(monkeypatch):
+    # Env-driven: walk through reload with GEMINI_MODEL unset in-process.
+    # (agent.py load_dotenv() may re-populate from a local .env, whose
+    # shipped value is gemini-3.8-flash; either way it must not be gemma.)
+    import importlib
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    import agent.agent as agent_module
+    importlib.reload(agent_module)
+    assert "gemma" not in agent_module.MODEL_NAME.lower()

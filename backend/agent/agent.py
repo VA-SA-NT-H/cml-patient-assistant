@@ -22,7 +22,11 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
 
-MODEL_NAME = "gemma-4-31b-it"
+# Single source of truth for the chat model (WebSocket + key validation).
+# GEMINI_MODEL also drives OCR in api/upload_parser.py. Default is a Flash
+# model: gemma-4-31b-it free tier caps input at 16k tokens/min, which a
+# single chat request with patient context can exceed on its own.
+MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 
 @retry(
     retry=retry_if_exception_type(ServerError),

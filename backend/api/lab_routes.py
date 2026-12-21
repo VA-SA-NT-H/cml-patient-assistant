@@ -374,7 +374,10 @@ async def upload_image(
 ):
     content = await _read_capped(file)
     _require_magic(content, (".png", ".jpg", ".jpeg", ".webp"), file.filename or "")
-    return parse_image(content)
+    # OCR with the requesting user's own uploaded key (BYOK, same as chat);
+    # parse_image falls back to the server env key when none is stored.
+    user_key = decrypt_maybe(get_setting("gemini_api_key", user_id=_user_id) or "")
+    return parse_image(content, api_key=user_key or None)
 
 
 @router.post("/lab-results/bulk")
@@ -710,8 +713,9 @@ async def validate_api_key(
     try:
         from google import genai
         client = genai.Client(api_key=data.value.strip())
+        from agent.agent import MODEL_NAME
         client.models.generate_content(
-            model="gemma-4-31b-it",
+            model=MODEL_NAME,
             contents="hi"
         )
         return {"valid": True}

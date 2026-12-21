@@ -182,7 +182,12 @@ def parse_pdf(file_content: bytes) -> list[dict]:
     return results
 
 
-def parse_image(file_content: bytes) -> list[dict]:
+def parse_image(file_content: bytes, api_key: str = None) -> list[dict]:
+    """Parse a lab report image, OCR via Gemini.
+
+    ``api_key`` is the requesting user's own uploaded key (BYOK, same key as
+    chat); falls back to the server env key when not supplied.
+    """
     """Parse a lab report image and extract values via OCR."""
     results = []
     if not file_content:
@@ -208,8 +213,8 @@ def parse_image(file_content: bytes) -> list[dict]:
         return results
 
     text = ""
-    # Use Gemini Vision for OCR
-    api_key = os.environ.get("GEMINI_API_KEY")
+    # Use Gemini Vision for OCR (user's uploaded key first, env as fallback)
+    api_key = api_key or os.environ.get("GEMINI_API_KEY")
     if api_key:
         try:
             from google import genai
@@ -226,7 +231,7 @@ def parse_image(file_content: bytes) -> list[dict]:
             mime_type = f"image/{img_format}" if img_format in ["png", "jpeg", "jpg", "webp"] else "image/png"
             
             response = client.models.generate_content(
-                model=os.environ.get("GEMINI_MODEL", "gemini-2.0-flash"),
+                model=os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"),
                 contents=[
                     types.Part.from_bytes(data=file_content, mime_type=mime_type),
                     prompt
