@@ -1,8 +1,16 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, JSONResponse
+from pydantic import BaseModel
 import os
 from authlib.integrations.starlette_client import OAuth
-from auth import create_jwt_token, get_current_user, cookie_secure, cookie_samesite
+from auth import (
+    create_jwt_token,
+    get_current_user,
+    cookie_secure,
+    cookie_samesite,
+    create_oauth_code,
+    consume_oauth_code,
+)
 from database import create_user, get_user_by_id, recompute_user_role
 from api.rate_limit import rate_limit
 
@@ -87,15 +95,16 @@ async def google_callback(
         logging.getLogger(__name__).error("User create/refresh failed", exc_info=True)
         return _error_redirect("db_error")
 
-    # Create JWT token
+    # Create JWT token (cookie) + short-lived single-use exchange code (for
+    # cross-site frontends where third-party cookies are blocked by browsers).
     jwt_token = create_jwt_token(
         user_id=user['user_id'],
         email=user['email'],
         name=user['name']
     )
+    oauth_code = create_oauth_code(user['user_id'])
 
-    # Redirect to frontend; the JWT rides in an HttpOnly cookie (not in the URL)
-    response = RedirectResponse(f"{frontend_url}/login")
+    response = RedirectResponse(f"{frontend_url}/login?code={oauth_code}")
     response.set_cookie(
         key="auth_token",
         value=jwt_token,
@@ -106,6 +115,42 @@ async def google_callback(
         path="/",
     )
     return response
+
+
+class ExchangeCodeRequest(BaseModel):
+    code: str
+
+
+@router.post("/exchange")
+async def exchange_oauth_code(
+    body: ExchangeCodeRequest,
+    request: Request,
+    _rl: None = Depends(rate_limit(30, 60.0, "oauth_exchange")),
+):
+    """Exchange a short-lived, single-use OAuth code for a session token."""
+    user_id = consume_oauth_code(body.code)
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Invalid or expired login code")
+    user = get_user_by_id(user_id)
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+
+    jwt_token = create_jwt_token(
+        user_id=user["user_id"],
+        email=user["email"],
+        name=user["name"],
+    )
+    resp = JSONResponse({"access_token": jwt_token})
+    resp.set_cookie(
+        key="auth_token",
+        value=jwt_token,
+        httponly=True,
+        secure=cookie_secure(),
+        samesite=cookie_samesite(),
+        max_age=24 * 60 * 60,
+        path="/",
+    )
+    return resp
 
 
 @router.post("/logout")

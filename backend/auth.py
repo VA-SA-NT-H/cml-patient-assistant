@@ -1,7 +1,7 @@
 import os
 import logging
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 
 # Load .env before reading JWT_SECRET at import time (env must win if already exported)
@@ -19,6 +19,7 @@ JWT_SECRET = os.getenv("JWT_SECRET")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRATION_HOURS = 24
 WS_TICKET_TTL_SECONDS = 120
+OAUTH_CODE_TTL_SECONDS = 60
 
 # Values that are obviously unconfigured (copied straight from .env.example)
 _PLACEHOLDER_SECRETS = {
@@ -130,6 +131,41 @@ def verify_ws_ticket(ticket: str) -> str | None:
         return None
     sub = data.get("sub") if isinstance(data, dict) else None
     return sub or None
+
+
+# Short-lived, single-use OAuth exchange code so cross-site SPAs (where
+# third-party cookies are blocked by browsers) can exchange ?code= over
+# POST /auth/exchange without putting the 24h JWT in the redirect URL.
+_oauth_code_serializer = URLSafeTimedSerializer(JWT_SECRET, salt="oauth-exchange")
+
+
+def create_oauth_code(user_id: str) -> str:
+    """Mint a short-lived, single-use OAuth exchange code."""
+    return _oauth_code_serializer.dumps({"sub": user_id, "jti": uuid.uuid4().hex})
+
+
+def consume_oauth_code(code: str) -> str | None:
+    """Verify signature/expiry and atomically consume a one-time OAuth code."""
+    try:
+        data = _oauth_code_serializer.loads(code, max_age=OAUTH_CODE_TTL_SECONDS)
+    except (BadSignature, SignatureExpired):
+        return None
+    if not isinstance(data, dict):
+        return None
+    sub = data.get("sub")
+    jti = data.get("jti")
+    if not sub or not jti:
+        return None
+    try:
+        from database import consume_one_time_jti
+
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=OAUTH_CODE_TTL_SECONDS)
+        if not consume_one_time_jti(jti, expires_at):
+            return None
+    except Exception:
+        logger.exception("OAuth exchange code consumption failed")
+        return None
+    return sub
 
 def create_jwt_token(user_id: str, email: str, name: str = None) -> str:
     """Create a JWT token for authenticated user."""

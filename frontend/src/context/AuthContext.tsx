@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect, type ReactNode } from 'react';
+import { createContext, useContext, useState, useEffect, useRef, type ReactNode } from 'react';
 import { apiClient } from '../api';
 
 interface User {
@@ -43,6 +43,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [grants, setGrants] = useState<Grant[]>([]);
   const [grantsLoaded, setGrantsLoaded] = useState(false);
   const [activePatientId, setActivePatientIdState] = useState<string | null>(null);
+  const fetchSeq = useRef(0);
 
   // Bootstrap session on mount: try cookie auth even when no localStorage
   // token exists (HttpOnly cookie survives browser restarts; legacy token path
@@ -56,14 +57,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [token]);
 
   const fetchUser = async () => {
+    const seq = ++fetchSeq.current;
     setAuthChecked(false);
     try {
       const response = await apiClient.get('/auth/me');
+      if (seq !== fetchSeq.current) return;
       if (response.ok) {
         const userData = await response.json();
+        if (seq !== fetchSeq.current) return;
         // Load caregiver grants before setting user so the default-patient
         // effect never runs with grants=[] (stale-patient race).
         await refreshGrants();
+        if (seq !== fetchSeq.current) return;
         setUser(userData);
       } else if (response.status === 401) {
         logout();
@@ -78,7 +83,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Bootstrap settled (success, 401 via apiClient throw, or network
       // failure): ProtectedRoute may now decide from user/isAuthenticated.
       // Cookie-only logins have no localStorage token to gate on.
-      setAuthChecked(true);
+      if (seq === fetchSeq.current) {
+        setAuthChecked(true);
+      }
     }
   };
 
@@ -121,21 +128,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const logout = () => {
-    // Clear the HttpOnly auth cookie server-side too (best effort) so the
-    // 24h credential does not survive sign-out on a shared browser.
-    fetch(`${apiClient.getBaseUrl()}/auth/logout`, { method: 'POST', credentials: 'include' })
-      .catch(() => { /* local cleanup still proceeds */ });
+    fetchSeq.current += 1;
+    const currentToken = token ?? localStorage.getItem('token');
+    // Clear the HttpOnly auth cookie and revoke JWT server-side (best effort)
+    // so the 24h credential does not survive sign-out on a shared browser.
+    fetch(`${apiClient.getBaseUrl()}/auth/logout`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: currentToken ? { Authorization: `Bearer ${currentToken}` } : undefined,
+    }).catch(() => { /* local cleanup still proceeds */ });
     localStorage.removeItem('token');
+    apiClient.setToken(null);
     setToken(null);
     setUser(null);
     setGrants([]);
     setGrantsLoaded(false);
     setActivePatientId(null);
-    apiClient.setActivePatient(null);
   };
 
   const handleSetToken = (newToken: string) => {
+    fetchSeq.current += 1;
     localStorage.setItem('token', newToken);
+    apiClient.setToken(newToken);
     setToken(newToken);
   };
 

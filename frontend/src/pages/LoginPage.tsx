@@ -1,9 +1,10 @@
-import { useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Box, Typography, Button, Paper, Stack, Alert } from '@mui/material';
+import { Box, Typography, Button, Paper, Stack, Alert, CircularProgress } from '@mui/material';
 import LocalHospitalIcon from '@mui/icons-material/LocalHospital';
 import PeopleOutlineIcon from '@mui/icons-material/PeopleOutline';
 import { useAuth } from '../context/AuthContext';
+import { apiClient } from '../api';
 import { MedicalDisclaimer } from '../components/MedicalDisclaimer';
 
 const OAUTH_ERRORS: Record<string, string> = {
@@ -18,11 +19,50 @@ export const LoginPage = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { login, isAuthenticated, setToken } = useAuth();
+  const exchangedCodeRef = useRef<string | null>(null);
+  const [exchanging, setExchanging] = useState(false);
+  const [exchangeError, setExchangeError] = useState<string | null>(null);
   const oauthError = searchParams.get('error');
-  const errorMessage = oauthError ? (OAUTH_ERRORS[oauthError] ?? 'Sign-in failed. Please try again.') : null;
+  const errorMessage =
+    exchangeError ??
+    (oauthError ? (OAUTH_ERRORS[oauthError] ?? 'Sign-in failed. Please try again.') : null);
 
   useEffect(() => {
-    // New OAuth flow delivers the session via HttpOnly cookie (no ?token=).
+    const code = searchParams.get('code');
+    if (code) {
+      if (exchangedCodeRef.current === code) return;
+      exchangedCodeRef.current = code;
+      setExchangeError(null);
+      setExchanging(true);
+      navigate('/login', { replace: true });
+
+      (async () => {
+        try {
+          const response = await fetch(`${apiClient.getBaseUrl()}/auth/exchange`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code }),
+          });
+          if (!response.ok) {
+            setExchangeError('Google sign-in could not be completed. Please try again.');
+            return;
+          }
+          const data = await response.json();
+          if (data?.access_token) {
+            setToken(data.access_token);
+          } else {
+            setExchangeError('Sign-in response was missing a session token. Please try again.');
+          }
+        } catch {
+          setExchangeError('Could not reach the server to complete sign-in. Please try again.');
+        } finally {
+          setExchanging(false);
+        }
+      })();
+      return;
+    }
+
     // Legacy transition: still accept ?token= once, then scrub it from history.
     const token = searchParams.get('token');
     if (token) {
@@ -92,8 +132,9 @@ export const LoginPage = () => {
         <Stack spacing={2}>
           <Button
             variant="contained"
-            startIcon={<LocalHospitalIcon />}
+            startIcon={exchanging ? <CircularProgress size={18} color="inherit" /> : <LocalHospitalIcon />}
             onClick={() => login('patient')}
+            disabled={exchanging}
             fullWidth
             size="large"
             sx={{
@@ -102,12 +143,13 @@ export const LoginPage = () => {
               fontSize: '1rem',
             }}
           >
-            Continue as patient
+            {exchanging ? 'Completing sign-in...' : 'Continue as patient'}
           </Button>
           <Button
             variant="outlined"
             startIcon={<PeopleOutlineIcon />}
             onClick={() => login('support')}
+            disabled={exchanging}
             fullWidth
             size="large"
             sx={{

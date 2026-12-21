@@ -102,6 +102,68 @@ def test_auth_cookies_use_samesite_none_in_production_and_lax_in_dev(monkeypatch
     assert "samesite=lax" in dev_logout and "; secure" not in dev_logout
 
 
+def test_oauth_exchange_code_is_single_use_and_returns_jwt(monkeypatch):
+    import asyncio
+    import json
+    from urllib.parse import urlparse, parse_qs
+    from types import SimpleNamespace
+    import auth
+    import database
+    from fastapi import HTTPException
+    from api import auth_routes
+
+    used_jtis = set()
+
+    def fake_consume_jti(jti, expires_at):
+        if jti in used_jtis:
+            return False
+        used_jtis.add(jti)
+        return True
+
+    async def fake_authorize_access_token(req):
+        return {
+            "userinfo": {
+                "sub": "user-123",
+                "email": "user@example.com",
+                "email_verified": True,
+                "name": "Test User",
+                "picture": None,
+            }
+        }
+
+    monkeypatch.setattr(database, "consume_one_time_jti", fake_consume_jti)
+    monkeypatch.setattr(auth_routes.oauth.google, "authorize_access_token", fake_authorize_access_token)
+    monkeypatch.setattr(auth_routes, "create_user", lambda **kw: {"user_id": "user-123"})
+    monkeypatch.setattr(auth_routes, "recompute_user_role", lambda uid: None)
+    monkeypatch.setattr(
+        auth_routes,
+        "get_user_by_id",
+        lambda uid: {"user_id": "user-123", "email": "user@example.com", "name": "Test User"},
+    )
+    monkeypatch.setenv("FRONTEND_URL", "https://app.example.com")
+
+    req = SimpleNamespace(session={"login_intent": "patient"}, cookies={}, headers={})
+    redirect = asyncio.run(auth_routes.google_callback(request=req, _rl=None))
+    location = redirect.headers["location"]
+    parsed = urlparse(location)
+    code = parse_qs(parsed.query)["code"][0]
+    # Long-lived JWT must never appear in the redirect URL
+    assert auth.verify_jwt_token(code) is None
+
+    body = auth_routes.ExchangeCodeRequest(code=code)
+    resp = asyncio.run(auth_routes.exchange_oauth_code(body=body, request=req, _rl=None))
+    payload = json.loads(resp.body.decode())
+    claims = auth.verify_jwt_token(payload["access_token"])
+    assert claims["sub"] == "user-123"
+
+    # Replaying the same code must fail
+    try:
+        asyncio.run(auth_routes.exchange_oauth_code(body=body, request=req, _rl=None))
+        assert False, "Expected second exchange to fail"
+    except HTTPException as exc:
+        assert exc.status_code == 401
+
+
 class _FakeClient:
     host = "10.0.0.9"
 

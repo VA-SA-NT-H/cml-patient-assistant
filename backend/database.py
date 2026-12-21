@@ -382,6 +382,29 @@ def is_token_revoked(jti: str) -> bool:
     return revoked
 
 
+def consume_one_time_jti(jti: str, expires_at) -> bool:
+    """Atomically claim a one-time jti in revoked_tokens. True iff unused."""
+    if not jti:
+        return False
+    if expires_at is None:
+        expires_at = datetime.now(timezone.utc)
+    elif isinstance(expires_at, (int, float)):
+        expires_at = datetime.fromtimestamp(expires_at, tz=timezone.utc)
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO revoked_tokens (jti, expires_at) VALUES (%s, %s) "
+            "ON CONFLICT (jti) DO NOTHING RETURNING jti",
+            (jti, expires_at),
+        )
+        claimed = cursor.fetchone() is not None
+        conn.commit()
+        return claimed
+    finally:
+        conn.close()
+
+
 def recompute_user_role(user_id: str) -> str:
     """Recompute users.role from login intent, accepted grants and own lab data.
 

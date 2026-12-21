@@ -113,6 +113,16 @@ def test_revoke_and_check_token_fake_db(monkeypatch):
     assert database.is_token_revoked("jti-1") is True
 
 
+def test_consume_one_time_jti_atomic_fake_db(monkeypatch):
+    import database
+
+    cur = _FakeCursor(fetchone_seq=[("jti-once",), None])
+    monkeypatch.setattr(database, "get_db_connection", lambda: _FakeConn(cur))
+    assert database.consume_one_time_jti("jti-once", 9999999999) is True
+    assert database.consume_one_time_jti("jti-once", 9999999999) is False
+    assert "ON CONFLICT (jti) DO NOTHING RETURNING jti" in cur.executed[0][0]
+
+
 def test_active_grants_prefer_user_id_binding(monkeypatch):
     import database
 
