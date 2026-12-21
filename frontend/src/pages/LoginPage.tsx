@@ -1,15 +1,25 @@
 import { useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Box, Typography, Button, Paper, Stack } from '@mui/material';
+import { Box, Typography, Button, Paper, Stack, Alert } from '@mui/material';
 import LocalHospitalIcon from '@mui/icons-material/LocalHospital';
 import PeopleOutlineIcon from '@mui/icons-material/PeopleOutline';
 import { useAuth } from '../context/AuthContext';
 import { MedicalDisclaimer } from '../components/MedicalDisclaimer';
 
+const OAUTH_ERRORS: Record<string, string> = {
+  oauth_failed: 'Google sign-in failed. Please try again.',
+  no_user_info: 'Could not retrieve your Google profile. Please try again.',
+  email_not_verified: 'Your Google account email must be verified to sign in.',
+  missing_identity: 'Google sign-in did not provide an account ID or email.',
+  db_error: 'Server error while completing sign-in. Please try again.',
+};
+
 export const LoginPage = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { login, isAuthenticated, setToken } = useAuth();
+  const oauthError = searchParams.get('error');
+  const errorMessage = oauthError ? (OAUTH_ERRORS[oauthError] ?? 'Sign-in failed. Please try again.') : null;
 
   useEffect(() => {
     // New OAuth flow delivers the session via HttpOnly cookie (no ?token=).
@@ -72,6 +82,12 @@ export const LoginPage = () => {
         <Typography variant="body1" color="text.secondary" sx={{ mb: 4 }}>
           Your personalized CML management companion
         </Typography>
+
+        {errorMessage && (
+          <Alert severity="error" sx={{ mb: 3, textAlign: 'left' }}>
+            {errorMessage}
+          </Alert>
+        )}
 
         <Stack spacing={2}>
           <Button

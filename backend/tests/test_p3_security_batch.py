@@ -38,6 +38,70 @@ def test_cookie_secure_defaults_on_in_production(monkeypatch):
     assert auth.cookie_secure() is False
 
 
+def test_cookie_samesite_follows_secure_and_allows_override(monkeypatch):
+    import auth
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.delenv("COOKIE_SECURE", raising=False)
+    monkeypatch.delenv("COOKIE_SAMESITE", raising=False)
+    assert auth.cookie_samesite() == "none"
+
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    assert auth.cookie_samesite() == "lax"
+
+    monkeypatch.setenv("COOKIE_SAMESITE", "strict")
+    assert auth.cookie_samesite() == "strict"
+
+    monkeypatch.setenv("COOKIE_SAMESITE", "invalid")
+    assert auth.cookie_samesite() == "lax"
+
+
+def test_auth_cookies_use_samesite_none_in_production_and_lax_in_dev(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from api import auth_routes
+
+    async def fake_authorize_access_token(req):
+        return {
+            "userinfo": {
+                "sub": "user-123",
+                "email": "user@example.com",
+                "email_verified": True,
+                "name": "Test User",
+                "picture": None,
+            }
+        }
+
+    monkeypatch.setattr(auth_routes.oauth.google, "authorize_access_token", fake_authorize_access_token)
+    monkeypatch.setattr(auth_routes, "create_user", lambda **kw: {"user_id": "user-123"})
+    monkeypatch.setattr(auth_routes, "recompute_user_role", lambda uid: None)
+    monkeypatch.setattr(
+        auth_routes,
+        "get_user_by_id",
+        lambda uid: {"user_id": "user-123", "email": "user@example.com", "name": "Test User"},
+    )
+    monkeypatch.setenv("FRONTEND_URL", "https://app.example.com")
+
+    def _run_for_env(env_name: str):
+        monkeypatch.setenv("ENVIRONMENT", env_name)
+        monkeypatch.delenv("COOKIE_SECURE", raising=False)
+        monkeypatch.delenv("COOKIE_SAMESITE", raising=False)
+        req = SimpleNamespace(session={"login_intent": "patient"}, cookies={}, headers={})
+        login_resp = asyncio.run(auth_routes.google_callback(request=req, _rl=None))
+        logout_resp = asyncio.run(auth_routes.logout(request=req))
+        login_cookies = [v.decode() for k, v in login_resp.raw_headers if k == b"set-cookie"]
+        logout_cookies = [v.decode() for k, v in logout_resp.raw_headers if k == b"set-cookie"]
+        return login_cookies[0].lower(), logout_cookies[0].lower()
+
+    prod_login, prod_logout = _run_for_env("production")
+    assert "samesite=none" in prod_login and "secure" in prod_login
+    assert "samesite=none" in prod_logout and "secure" in prod_logout
+
+    dev_login, dev_logout = _run_for_env("development")
+    assert "samesite=lax" in dev_login and "; secure" not in dev_login
+    assert "samesite=lax" in dev_logout and "; secure" not in dev_logout
+
+
 class _FakeClient:
     host = "10.0.0.9"
 

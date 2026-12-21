@@ -57,6 +57,22 @@ def cookie_secure() -> bool:
     return is_production_environment()
 
 
+_VALID_SAMESITE = {"lax", "strict", "none"}
+
+
+def cookie_samesite() -> str:
+    """SameSite cookie policy: explicit COOKIE_SAMESITE wins; else 'none' when
+    Secure (required for cross-site SPA -> API fetches) and 'lax' on HTTP.
+    """
+    explicit = os.getenv("COOKIE_SAMESITE")
+    if explicit is not None:
+        val = explicit.strip().lower()
+        if val in _VALID_SAMESITE:
+            return val
+        logger.warning("Invalid COOKIE_SAMESITE=%r; falling back to default", explicit)
+    return "none" if cookie_secure() else "lax"
+
+
 def _validate_jwt_secret(secret: str) -> None:
     """Reject obviously-unconfigured secrets; warn on weak ones.
 

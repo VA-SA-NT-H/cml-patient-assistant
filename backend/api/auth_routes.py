@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 import os
 from authlib.integrations.starlette_client import OAuth
-from auth import create_jwt_token, get_current_user, cookie_secure
+from auth import create_jwt_token, get_current_user, cookie_secure, cookie_samesite
 from database import create_user, get_user_by_id, recompute_user_role
 from api.rate_limit import rate_limit
 
@@ -101,7 +101,7 @@ async def google_callback(
         value=jwt_token,
         httponly=True,
         secure=cookie_secure(),
-        samesite="lax",
+        samesite=cookie_samesite(),
         max_age=24 * 60 * 60,
         path="/",
     )
@@ -128,7 +128,13 @@ async def logout(request: Request):
     response = {"message": "Logged out"}
     from fastapi.responses import JSONResponse
     resp = JSONResponse(response)
-    resp.delete_cookie(key="auth_token", path="/", secure=cookie_secure(), samesite="lax")
+    resp.delete_cookie(
+        key="auth_token",
+        path="/",
+        httponly=True,
+        secure=cookie_secure(),
+        samesite=cookie_samesite(),
+    )
     return resp
 
 @router.post("/ws-ticket")
