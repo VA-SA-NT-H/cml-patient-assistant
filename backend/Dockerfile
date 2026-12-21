@@ -36,7 +36,7 @@ WORKDIR /app
 
 # Explicit copy list: .dockerignore already excludes .env, venv, caches,
 # tests, local *.db files, and data/.
-COPY --chown=appuser:appuser __init__.py auth.py database.py encryption.py lab_values.py lab_warnings.py ./
+COPY --chown=appuser:appuser __init__.py auth.py database.py encryption.py lab_values.py lab_warnings.py reporting.py ./
 COPY --chown=appuser:appuser scripts ./scripts
 COPY --chown=appuser:appuser requirements.txt ./
 COPY --chown=appuser:appuser api ./api
