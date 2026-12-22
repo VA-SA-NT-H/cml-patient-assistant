@@ -146,3 +146,60 @@ def test_ws_rejects_third_party(chat):
     with pytest.raises(WebSocketDisconnect):
         with client.websocket_connect(f"/ws/supporter-chat?token={tok}&patient_id=p1&grant_id=3") as ws:
             ws.receive_json()
+
+
+def test_rest_delete_single_and_multiple_messages_and_ws_broadcast(chat, monkeypatch):
+    import api.supporter_chat_routes as routes
+
+    calls = []
+
+    def fake_delete(gid, sender_uid, ids):
+        calls.append((gid, sender_uid, list(ids)))
+        return [i for i in ids if i in (1, 2, 4)]
+
+    monkeypatch.setattr(routes, "delete_supporter_messages", fake_delete)
+
+    client = _client()
+    _as("p1", "p@example.com")
+
+    # Empty list rejected
+    assert client.post("/api/supporter-messages/3/delete", json={"message_ids": []}).status_code == 400
+
+    # Single delete
+    resp = client.post("/api/supporter-messages/3/delete", json={"message_ids": [1]})
+    assert resp.status_code == 200
+    assert resp.json() == {"deleted_ids": [1], "deleted_count": 1}
+    assert calls[-1] == (3, "p1", [1])
+
+    # Multiple delete with live WS broadcast to both sides
+    ptok = create_jwt_token("p1", "p@example.com")
+    ctok = create_jwt_token("c1", "c@example.com")
+    with client.websocket_connect(f"/ws/supporter-chat?token={ptok}&patient_id=p1&grant_id=3") as pws:
+        assert pws.receive_json()["type"] == "presence"
+        with client.websocket_connect(f"/ws/supporter-chat?token={ctok}&patient_id=p1") as sws:
+            assert sws.receive_json()["type"] == "presence"
+            assert pws.receive_json()["type"] == "presence"
+
+            resp = client.post("/api/supporter-messages/3/delete", json={"message_ids": [2, 4, 99]})
+            assert resp.status_code == 200
+            assert resp.json() == {"deleted_ids": [2, 4], "deleted_count": 2}
+            assert calls[-1] == (3, "p1", [2, 4, 99])
+
+            assert sws.receive_json() == {"type": "deleted", "grant_id": 3, "message_ids": [2, 4]}
+            assert pws.receive_json() == {"type": "deleted", "grant_id": 3, "message_ids": [2, 4]}
+
+    # Third party, pending, and revoked denied
+    _as("intruder", "x@example.com")
+    assert client.post("/api/supporter-messages/3/delete", json={"message_ids": [1]}).status_code == 403
+    _as("p1", "p@example.com")
+    chat["status"] = "pending"
+    assert client.post("/api/supporter-messages/3/delete", json={"message_ids": [1]}).status_code == 403
+    chat["status"] = "revoked"
+    assert client.post("/api/supporter-messages/3/delete", json={"message_ids": [1]}).status_code == 403
+
+
+def test_rest_delete_over_limit_rejected(chat):
+    client = _client()
+    _as("p1", "p@example.com")
+    resp = client.post("/api/supporter-messages/3/delete", json={"message_ids": list(range(1, 502))})
+    assert resp.status_code == 400

@@ -394,10 +394,13 @@ async def bulk_create_lab_results(data: BulkCreate, user_id: str = Depends(requi
 
 @router.get("/dashboard")
 async def get_dashboard(patient_id: str = Depends(require_patient_access)):
-    lab_results = get_lab_results(user_id=patient_id)
-    treatments = get_treatments(user_id=patient_id)
-
-    milestones = compute_milestones(user_id=patient_id)
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        lab_future = executor.submit(get_lab_results, None, patient_id)
+        treatments_future = executor.submit(get_treatments, patient_id)
+        milestones_future = executor.submit(compute_milestones, patient_id)
+        lab_results = lab_future.result()
+        treatments = treatments_future.result()
+        milestones = milestones_future.result()
 
     # Latest values
     latest = {}
@@ -427,20 +430,19 @@ async def get_dashboard(patient_id: str = Depends(require_patient_access)):
 @router.get("/dashboard/full")
 async def get_dashboard_full(patient_id: str = Depends(require_patient_access)):
     """Aggregate all dashboard data in a single response."""
-    with ThreadPoolExecutor(max_workers=6) as executor:
+    with ThreadPoolExecutor(max_workers=5) as executor:
         futures = {
             "lab_results": executor.submit(get_lab_results, None, patient_id),
             "treatments": executor.submit(get_treatments, patient_id),
             "checkup_records": executor.submit(get_checkup_records, patient_id),
             "next_checkup_reminders": executor.submit(get_checkup_reminders, patient_id),
+            "milestones": executor.submit(compute_milestones, patient_id),
         }
         lab_results = futures["lab_results"].result()
         treatments = futures["treatments"].result()
         checkup_records = futures["checkup_records"].result()
         next_checkup_reminders = futures["next_checkup_reminders"].result()
-
-    # Milestones
-    milestones = compute_milestones(user_id=patient_id)
+        milestones = futures["milestones"].result()
 
     # Latest values
     latest = {}

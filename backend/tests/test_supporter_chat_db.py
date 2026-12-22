@@ -157,3 +157,22 @@ def test_erasure_deletes_supporter_messages_before_grants(monkeypatch):
         assert msg_idx < grant_idx, f"{fn_name}: messages (FK) must be deleted before grants"
         q = qs[msg_idx]
         assert "patient_id" in q and "sender_user_id" in q
+
+
+def test_delete_supporter_messages_scopes_sender_and_deduplicates(monkeypatch):
+    cur = FakeCursor()
+    cur._fetchall = lambda: [(2,), (5,)]
+    db = _patched(monkeypatch, cur)
+    deleted = db.delete_supporter_messages(3, sender_user_id="p1", message_ids=[5, 2, 5])
+    assert deleted == [2, 5]
+    q, params = cur.executed[-1]
+    assert "DELETE FROM supporter_messages" in q
+    assert "grant_id = %s" in q and "sender_user_id = %s" in q and "ANY(%s)" in q
+    assert params == (3, "p1", [2, 5])
+
+
+def test_delete_supporter_messages_empty_list_noop(monkeypatch):
+    cur = FakeCursor()
+    db = _patched(monkeypatch, cur)
+    assert db.delete_supporter_messages(3, sender_user_id="p1", message_ids=[]) == []
+    assert cur.executed == []

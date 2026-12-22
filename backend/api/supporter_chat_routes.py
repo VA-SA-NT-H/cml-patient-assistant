@@ -3,11 +3,13 @@ import os
 import sys
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from api.supporter_registry import supporter_registry
 from auth import get_current_user_info
 from database import (
+    delete_supporter_messages,
     get_grant,
     get_supporter_threads,
     list_supporter_messages,
@@ -17,6 +19,11 @@ from database import (
 router = APIRouter(prefix="/api/supporter-messages", tags=["supporter-messages"])
 
 MAX_MESSAGE_LENGTH = 2000
+MAX_BULK_DELETE = 500
+
+
+class DeleteMessagesRequest(BaseModel):
+    message_ids: list[int]
 
 
 def other_role(role: str) -> str:
@@ -80,3 +87,32 @@ async def mark_thread_read(grant_id: int, info: dict = Depends(get_current_user_
             },
         )
     return {"marked": marked}
+
+
+@router.post("/{grant_id}/delete")
+async def delete_thread_messages(
+    grant_id: int,
+    body: DeleteMessagesRequest,
+    info: dict = Depends(get_current_user_info),
+):
+    """Delete one or more of the caller's own messages in this thread."""
+    grant, role = authorized_grant(get_grant(grant_id), info["user_id"])
+    if not body.message_ids:
+        raise HTTPException(status_code=400, detail="No messages specified")
+    if len(body.message_ids) > MAX_BULK_DELETE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot delete more than {MAX_BULK_DELETE} messages at once",
+        )
+    deleted_ids = delete_supporter_messages(
+        grant["id"], info["user_id"], body.message_ids
+    )
+    if deleted_ids:
+        payload = {
+            "type": "deleted",
+            "grant_id": grant["id"],
+            "message_ids": deleted_ids,
+        }
+        await supporter_registry.send_to(grant["id"], other_role(role), payload)
+        await supporter_registry.send_to(grant["id"], role, payload)
+    return {"deleted_ids": deleted_ids, "deleted_count": len(deleted_ids)}

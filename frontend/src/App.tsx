@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Box, Typography, CircularProgress, Chip, IconButton, Tooltip } from '@mui/material';
 import LocalHospitalIcon from '@mui/icons-material/LocalHospital';
@@ -8,16 +8,31 @@ import MenuIcon from '@mui/icons-material/Menu';
 import { Sidebar } from './components/Sidebar';
 import { ChatMessage } from './components/ChatMessage';
 import { ChatInput } from './components/ChatInput';
-import { Dashboard } from './pages/Dashboard';
-import { Settings } from './pages/Settings';
-import { Sharing } from './pages/Sharing';
-import { Messages } from './pages/Messages';
 import { IncomingInviteBanner } from './components/IncomingInviteBanner';
 import { WaitingForInvite } from './components/WaitingForInvite';
 import { ReadOnlyBanner } from './components/ReadOnlyBanner';
 import { ApiKeySetup } from './components/ApiKeySetup';
 import { useAuth } from './context/AuthContext';
 import { apiClient } from './api';
+
+const Dashboard = lazy(() =>
+  import('./pages/Dashboard').then(m => ({ default: m.Dashboard }))
+);
+const Settings = lazy(() =>
+  import('./pages/Settings').then(m => ({ default: m.Settings }))
+);
+const Sharing = lazy(() =>
+  import('./pages/Sharing').then(m => ({ default: m.Sharing }))
+);
+const Messages = lazy(() =>
+  import('./pages/Messages').then(m => ({ default: m.Messages }))
+);
+
+const routeFallback = (
+  <Box sx={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+    <CircularProgress size={24} />
+  </Box>
+);
 
 interface Block {
   type: 'explanation' | 'key_points' | 'steps' | 'table' | 'warning' | 'sources';
@@ -423,19 +438,27 @@ function App() {
         {isSettings ? (
           // Settings is account-level (API key, sign out), so it must stay
           // reachable for no-grant supporters stuck on the waiting screen.
-          <Settings />
+          <Suspense fallback={routeFallback}>
+            <Settings />
+          </Suspense>
         ) : isMessages ? (
           // Keyed by patient so a supporter switching patients remounts with
           // the correct thread selected.
-          <Messages key={activePatientId ?? 'none'} />
+          <Suspense fallback={routeFallback}>
+            <Messages key={activePatientId ?? 'none'} />
+          </Suspense>
         ) : showWaiting ? (
           <WaitingForInvite />
         ) : isDashboard ? (
           // Keyed by patient so a caregiver switching patients remounts the
           // whole dashboard subtree and re-fetches the correct patient's data.
-          <Dashboard key={activePatientId ?? 'none'} refreshKey={dashboardRefreshKey} />
+          <Suspense fallback={routeFallback}>
+            <Dashboard key={activePatientId ?? 'none'} refreshKey={dashboardRefreshKey} />
+          </Suspense>
         ) : isSharing ? (
-          <Sharing />
+          <Suspense fallback={routeFallback}>
+            <Sharing />
+          </Suspense>
         ) : (
           <>
             {hasApiKey === false ? (

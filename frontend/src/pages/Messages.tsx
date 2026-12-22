@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Avatar, Badge, Box, CircularProgress, IconButton, List, ListItemButton,
-  ListItemText, Paper, TextField, Typography, useMediaQuery, useTheme,
+  Alert, Avatar, Badge, Box, Button, Checkbox, CircularProgress,
+  Dialog, DialogActions, DialogContent, DialogTitle, IconButton, List,
+  ListItemButton, ListItemText, Paper, TextField, Tooltip, Typography,
 } from '@mui/material';
 import SendIcon from '@mui/icons-material/Send';
 import DoneIcon from '@mui/icons-material/Done';
 import DoneAllIcon from '@mui/icons-material/DoneAll';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import ForumIcon from '@mui/icons-material/Forum';
+import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
+import ChecklistIcon from '@mui/icons-material/Checklist';
+import CloseIcon from '@mui/icons-material/Close';
 import { apiClient } from '../api';
 import { useAuth } from '../context/AuthContext';
 
@@ -43,9 +47,7 @@ function fmtTime(iso?: string | null): string {
 }
 
 export function Messages() {
-  const { user, intent, activePatientId } = useAuth();
-  const theme = useTheme();
-  const isSmall = useMediaQuery(theme.breakpoints.down('sm'));
+  const { user, intent } = useAuth();
 
   const [threads, setThreads] = useState<SupporterThread[]>([]);
   const [loadingThreads, setLoadingThreads] = useState(true);
@@ -57,19 +59,33 @@ export function Messages() {
   const [peerTyping, setPeerTyping] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
 
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [deleteConfirmIds, setDeleteConfirmIds] = useState<number[] | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
   const wsRef = useRef<WebSocket | null>(null);
   const messagesRef = useRef<SupporterMessage[]>(messages);
   messagesRef.current = messages;
   const selectedThread =
     threads.find(t => t.grant_id === selectedGrantId) ?? null;
-  const selectedRef = useRef<SupporterThread | null>(null);
-  selectedRef.current = selectedThread;
   const bottomRef = useRef<HTMLDivElement>(null);
+  const lastScrolledKeyRef = useRef<string | null>(null);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastTypingSentRef = useRef(0);
 
+  const myDeletableIds = messages
+    .filter(m => m.sender_user_id === user?.user_id && typeof m.id === 'number')
+    .map(m => m.id as number);
+
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const last = messages[messages.length - 1];
+    const lastKey = last ? String(last.id ?? last.temp_id ?? messages.length) : null;
+    if ((lastKey && lastKey !== lastScrolledKeyRef.current) || peerTyping) {
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+      if (lastKey) lastScrolledKeyRef.current = lastKey;
+    }
   }, [messages, peerTyping]);
 
   const loadThreads = useCallback(async () => {
@@ -84,16 +100,6 @@ export function Messages() {
   }, []);
 
   useEffect(() => { loadThreads(); }, [loadThreads]);
-
-  // Supporters land on the thread for the patient they are currently viewing.
-  useEffect(() => {
-    if (selectedGrantId !== null || threads.length === 0) return;
-    const match =
-      intent === 'support' && activePatientId
-        ? threads.find(t => t.patient_id === activePatientId)
-        : undefined;
-    setSelectedGrantId((match ?? threads[0]).grant_id);
-  }, [threads, selectedGrantId, intent, activePatientId]);
 
   const markRead = useCallback(async (grantId: number) => {
     try {
@@ -111,8 +117,13 @@ export function Messages() {
     (async () => {
       setLoadingHistory(true);
       setMessages([]);
+      lastScrolledKeyRef.current = null;
       setPeerOnline(false);
       setPeerTyping(false);
+      setSelectMode(false);
+      setSelectedIds(new Set());
+      setDeleteConfirmIds(null);
+      setDeleteError(null);
       try {
         const history = await apiClient.getSupporterMessages(selectedGrantId);
         if (!cancelled && Array.isArray(history)) {
@@ -168,6 +179,15 @@ export function Messages() {
                 : m,
             ),
           );
+        } else if (data.type === 'deleted' && Array.isArray(data.message_ids)) {
+          const deletedSet = new Set<number>(data.message_ids);
+          setMessages(prev => prev.filter(m => !(m.id !== undefined && deletedSet.has(m.id))));
+          setSelectedIds(prev => {
+            if (prev.size === 0) return prev;
+            const next = new Set(prev);
+            deletedSet.forEach(id => next.delete(id));
+            return next;
+          });
         } else if (data.type === 'error') {
           console.error('Supporter chat error:', data.message);
         }
@@ -251,21 +271,97 @@ export function Messages() {
     }
   };
 
+  const handleBackToThreads = () => {
+    setSelectedGrantId(null);
+    setSelectMode(false);
+    setSelectedIds(new Set());
+    setDeleteConfirmIds(null);
+    setDeleteError(null);
+    loadThreads();
+  };
+
+  const toggleSelectId = (id: number) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleEnterSelectMode = (initialId?: number) => {
+    setSelectMode(true);
+    setSelectedIds(initialId !== undefined ? new Set([initialId]) : new Set());
+  };
+
+  const handleExitSelectMode = () => {
+    setSelectMode(false);
+    setSelectedIds(new Set());
+  };
+
+  const allSelected =
+    myDeletableIds.length > 0 && myDeletableIds.every(id => selectedIds.has(id));
+
+  const handleToggleSelectAll = () => {
+    if (allSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(myDeletableIds));
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (selectedGrantId === null || !deleteConfirmIds || deleteConfirmIds.length === 0) return;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      const res = await apiClient.deleteSupporterMessages(selectedGrantId, deleteConfirmIds);
+      const deletedSet = new Set<number>(res.deleted_ids ?? []);
+      setMessages(prev => prev.filter(m => !(m.id !== undefined && deletedSet.has(m.id))));
+      setSelectedIds(prev => {
+        const next = new Set(prev);
+        deletedSet.forEach(id => next.delete(id));
+        return next;
+      });
+      if (selectMode) {
+        setSelectMode(false);
+        setSelectedIds(new Set());
+      }
+      setDeleteConfirmIds(null);
+      loadThreads();
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Failed to delete messages');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const threadList = (
-    <Paper elevation={0} sx={{ width: { xs: '100%', sm: 300 }, flexShrink: 0, borderRadius: 2, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
-      <Box sx={{ px: 2, py: 1.5, borderBottom: '1px solid', borderColor: 'divider' }}>
-        <Typography variant="h6" sx={{ fontFamily: '"Space Grotesk", sans-serif', fontWeight: 700, fontSize: '1rem' }}>
+    <Paper
+      elevation={0}
+      sx={{
+        flex: 1,
+        width: '100%',
+        minWidth: 0,
+        borderRadius: 2,
+        overflow: 'hidden',
+        display: 'flex',
+        flexDirection: 'column',
+      }}
+    >
+      <Box sx={{ px: { xs: 2, sm: 3 }, py: 2, borderBottom: '1px solid', borderColor: 'divider' }}>
+        <Typography variant="h6" sx={{ fontFamily: '"Space Grotesk", sans-serif', fontWeight: 700, fontSize: '1.1rem' }}>
           Messages
         </Typography>
         <Typography variant="caption" color="text.secondary">
-          Direct chat with {intent === 'support' ? 'your patient' : 'your supporter'}
+          Direct chat with {intent === 'support' ? 'your patients' : 'your supporters'}
         </Typography>
       </Box>
       {loadingThreads ? (
-        <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}><CircularProgress size={24} /></Box>
+        <Box sx={{ display: 'flex', justifyContent: 'center', py: 6 }}><CircularProgress size={24} /></Box>
       ) : threads.length === 0 ? (
-        <Box sx={{ px: 2, py: 4, textAlign: 'center' }}>
-          <ForumIcon sx={{ fontSize: 36, color: 'text.secondary', opacity: 0.35, mb: 1 }} />
+        <Box sx={{ px: 2, py: 6, textAlign: 'center' }}>
+          <ForumIcon sx={{ fontSize: 40, color: 'text.secondary', opacity: 0.35, mb: 1 }} />
           <Typography variant="body2" color="text.secondary">
             {intent === 'support'
               ? 'No patient has granted you access yet. Accept an invitation from Sharing first.'
@@ -273,26 +369,39 @@ export function Messages() {
           </Typography>
         </Box>
       ) : (
-        <List sx={{ overflowY: 'auto' }}>
+        <List sx={{ overflowY: 'auto', p: 0 }}>
           {threads.map(t => (
             <ListItemButton
               key={t.grant_id}
-              selected={t.grant_id === selectedGrantId}
               onClick={() => setSelectedGrantId(t.grant_id)}
+              sx={{
+                px: { xs: 2, sm: 3 },
+                py: 1.5,
+                borderBottom: '1px solid',
+                borderColor: 'divider',
+              }}
             >
-              <Avatar src={t.counterpart_picture_url ?? undefined} sx={{ width: 36, height: 36, mr: 1.5, fontSize: '0.85rem' }}>
+              <Avatar src={t.counterpart_picture_url ?? undefined} sx={{ width: 42, height: 42, mr: 1.75, fontSize: '0.95rem' }}>
                 {(t.counterpart_name ?? '?').charAt(0).toUpperCase()}
               </Avatar>
               <ListItemText
                 primary={t.counterpart_name ?? 'Unknown'}
                 secondary={t.last_message ?? 'No messages yet'}
                 slotProps={{
-                  secondary: { noWrap: true, typography: { fontSize: '0.75rem' } },
+                  primary: { noWrap: true, sx: { fontWeight: t.unread_count > 0 ? 700 : 500 } },
+                  secondary: { noWrap: true, typography: { fontSize: '0.8rem' } },
                 }}
               />
-              {t.unread_count > 0 && (
-                <Badge badgeContent={t.unread_count} color="error" sx={{ ml: 1 }} />
-              )}
+              <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 0.5, ml: 1.5, flexShrink: 0 }}>
+                {t.last_at && (
+                  <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.7rem' }}>
+                    {fmtTime(t.last_at)}
+                  </Typography>
+                )}
+                {t.unread_count > 0 && (
+                  <Badge badgeContent={t.unread_count} color="error" sx={{ mr: 0.75 }} />
+                )}
+              </Box>
             </ListItemButton>
           ))}
         </List>
@@ -301,25 +410,88 @@ export function Messages() {
   );
 
   const conversation = selectedThread ? (
-    <Paper elevation={0} sx={{ flex: 1, minWidth: 0, borderRadius: 2, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, px: 2, py: 1.25, borderBottom: '1px solid', borderColor: 'divider' }}>
-        {isSmall && (
-          <IconButton size="small" onClick={() => setSelectedGrantId(null)} aria-label="Back to threads">
-            <ArrowBackIcon fontSize="small" />
-          </IconButton>
-        )}
-        <Avatar src={selectedThread.counterpart_picture_url ?? undefined} sx={{ width: 34, height: 34, fontSize: '0.8rem' }}>
-          {(selectedThread.counterpart_name ?? '?').charAt(0).toUpperCase()}
-        </Avatar>
-        <Box sx={{ flex: 1, minWidth: 0 }}>
-          <Typography variant="body2" sx={{ fontWeight: 600 }} noWrap>
-            {selectedThread.counterpart_name ?? 'Unknown'}
+    <Paper
+      elevation={0}
+      sx={{
+        flex: 1,
+        width: '100%',
+        minWidth: 0,
+        borderRadius: 2,
+        display: 'flex',
+        flexDirection: 'column',
+        overflow: 'hidden',
+      }}
+    >
+      {selectMode ? (
+        <Box
+          sx={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 1,
+            px: 2,
+            py: 1.25,
+            borderBottom: '1px solid',
+            borderColor: 'divider',
+            bgcolor: 'action.hover',
+          }}
+        >
+          <Tooltip title="Cancel selection">
+            <IconButton size="small" onClick={handleExitSelectMode} aria-label="Cancel selection">
+              <CloseIcon fontSize="small" />
+            </IconButton>
+          </Tooltip>
+          <Typography variant="body2" sx={{ fontWeight: 600, flex: 1 }}>
+            {selectedIds.size} selected
           </Typography>
-          <Typography variant="caption" sx={{ color: peerOnline ? 'success.main' : 'text.secondary' }}>
-            {peerTyping ? 'typing…' : peerOnline ? 'Online' : wsConnected ? 'Offline' : 'Connecting…'}
-          </Typography>
+          <Button size="small" onClick={handleToggleSelectAll} disabled={myDeletableIds.length === 0}>
+            {allSelected ? 'Deselect all' : 'Select all'}
+          </Button>
+          <Button
+            size="small"
+            variant="contained"
+            color="error"
+            startIcon={<DeleteOutlineIcon fontSize="small" />}
+            disabled={selectedIds.size === 0}
+            onClick={() => {
+              setDeleteError(null);
+              setDeleteConfirmIds(Array.from(selectedIds));
+            }}
+          >
+            Delete
+          </Button>
         </Box>
-      </Box>
+      ) : (
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, px: 2, py: 1.25, borderBottom: '1px solid', borderColor: 'divider' }}>
+          <Tooltip title="Back to messages">
+            <IconButton size="small" onClick={handleBackToThreads} aria-label="Back to messages">
+              <ArrowBackIcon fontSize="small" />
+            </IconButton>
+          </Tooltip>
+          <Avatar src={selectedThread.counterpart_picture_url ?? undefined} sx={{ width: 34, height: 34, fontSize: '0.8rem' }}>
+            {(selectedThread.counterpart_name ?? '?').charAt(0).toUpperCase()}
+          </Avatar>
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            <Typography variant="body2" sx={{ fontWeight: 600 }} noWrap>
+              {selectedThread.counterpart_name ?? 'Unknown'}
+            </Typography>
+            <Typography variant="caption" sx={{ color: peerOnline ? 'success.main' : 'text.secondary' }}>
+              {peerTyping ? 'typing…' : peerOnline ? 'Online' : wsConnected ? 'Offline' : 'Connecting…'}
+            </Typography>
+          </Box>
+          <Tooltip title="Select messages">
+            <span>
+              <IconButton
+                size="small"
+                onClick={() => handleEnterSelectMode()}
+                disabled={myDeletableIds.length === 0}
+                aria-label="Select messages"
+              >
+                <ChecklistIcon fontSize="small" />
+              </IconButton>
+            </span>
+          </Tooltip>
+        </Box>
+      )}
 
       <Box sx={{ flex: 1, overflowY: 'auto', px: 2, py: 1.5 }}>
         {loadingHistory ? (
@@ -331,8 +503,76 @@ export function Messages() {
         ) : (
           messages.map((m, i) => {
             const mine = m.sender_user_id === user?.user_id;
+            const canDelete = mine && typeof m.id === 'number';
+            const isSelected = canDelete && selectedIds.has(m.id as number);
             return (
-              <Box key={m.id ?? m.temp_id ?? i} sx={{ display: 'flex', justifyContent: mine ? 'flex-end' : 'flex-start', mb: 1 }}>
+              <Box
+                key={m.id ?? m.temp_id ?? i}
+                className="msg-row"
+                onClick={selectMode && canDelete ? () => toggleSelectId(m.id as number) : undefined}
+                sx={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: selectMode && canDelete ? 'space-between' : (mine ? 'flex-end' : 'flex-start'),
+                  gap: 0.75,
+                  mb: 1,
+                  px: 0.5,
+                  py: 0.25,
+                  borderRadius: 1.5,
+                  bgcolor: isSelected ? 'action.selected' : 'transparent',
+                  cursor: selectMode && canDelete ? 'pointer' : 'default',
+                  opacity: selectMode && !canDelete ? 0.6 : 1,
+                  transition: 'background-color 0.12s ease',
+                  '&:hover .msg-actions, &:focus-within .msg-actions': {
+                    opacity: 1,
+                  },
+                }}
+              >
+                {selectMode && canDelete && (
+                  <Checkbox
+                    size="small"
+                    checked={isSelected}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={() => toggleSelectId(m.id as number)}
+                    inputProps={{ 'aria-label': 'Select message' }}
+                  />
+                )}
+                {!selectMode && canDelete && (
+                  <Box
+                    className="msg-actions"
+                    sx={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 0.25,
+                      opacity: 0,
+                      transition: 'opacity 0.15s ease',
+                    }}
+                  >
+                    <Tooltip title="Select">
+                      <IconButton
+                        size="small"
+                        onClick={() => handleEnterSelectMode(m.id as number)}
+                        aria-label="Select message"
+                        sx={{ color: 'text.secondary', '&:hover': { color: 'primary.main' } }}
+                      >
+                        <ChecklistIcon sx={{ fontSize: 16 }} />
+                      </IconButton>
+                    </Tooltip>
+                    <Tooltip title="Delete">
+                      <IconButton
+                        size="small"
+                        onClick={() => {
+                          setDeleteError(null);
+                          setDeleteConfirmIds([m.id as number]);
+                        }}
+                        aria-label="Delete message"
+                        sx={{ color: 'text.secondary', '&:hover': { color: 'error.main' } }}
+                      >
+                        <DeleteOutlineIcon sx={{ fontSize: 16 }} />
+                      </IconButton>
+                    </Tooltip>
+                  </Box>
+                )}
                 <Box
                   sx={{
                     maxWidth: '75%',
@@ -396,17 +636,49 @@ export function Messages() {
         </IconButton>
       </Box>
     </Paper>
-  ) : (
-    <Paper elevation={0} sx={{ flex: 1, minWidth: 0, borderRadius: 2, display: 'flex', alignItems: 'center', justifyContent: 'center', p: 3 }}>
-      <Typography variant="body2" color="text.secondary">
-        Select a conversation to start chatting.
-      </Typography>
-    </Paper>
-  );
+  ) : null;
+
+  const confirmCount = deleteConfirmIds?.length ?? 0;
 
   return (
-    <Box sx={{ flex: 1, display: 'flex', gap: 2, p: { xs: 1.5, sm: 3 }, minHeight: 0 }}>
-      {isSmall ? (selectedThread ? conversation : threadList) : (<>{threadList}{conversation}</>)}
+    <Box sx={{ flex: 1, display: 'flex', p: { xs: 1.5, sm: 3 }, minHeight: 0 }}>
+      {selectedThread ? conversation : threadList}
+
+      <Dialog
+        open={deleteConfirmIds !== null}
+        onClose={() => !deleting && setDeleteConfirmIds(null)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle>
+          {confirmCount === 1 ? 'Delete message?' : `Delete ${confirmCount} messages?`}
+        </DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" color="text.secondary">
+            {confirmCount === 1
+              ? 'This will permanently delete this message for everyone in this chat.'
+              : `This will permanently delete these ${confirmCount} messages for everyone in this chat.`}
+          </Typography>
+          {deleteError && (
+            <Alert severity="error" sx={{ mt: 2 }}>
+              {deleteError}
+            </Alert>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setDeleteConfirmIds(null)} disabled={deleting}>
+            Cancel
+          </Button>
+          <Button
+            onClick={handleConfirmDelete}
+            color="error"
+            variant="contained"
+            disabled={deleting}
+          >
+            {deleting ? 'Deleting…' : 'Delete'}
+          </Button>
+        </DialogActions>
+      </Dialog>
     </Box>
   );
 }

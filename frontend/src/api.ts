@@ -195,6 +195,17 @@ class ApiClient {
     return this.post(`/api/supporter-messages/${grantId}/read`);
   }
 
+  async deleteSupporterMessages(grantId: number, messageIds: number[]): Promise<{ deleted_ids: number[]; deleted_count: number }> {
+    const response = await this.post(`/api/supporter-messages/${grantId}/delete`, {
+      message_ids: messageIds,
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.detail || `Delete failed (${response.status})`);
+    }
+    return response.json();
+  }
+
   /** WS URL for supporter chat (ticket-preferred, mirroring getWsUrl). */
   async getSupporterWsUrl(patientId: string | null, grantId: number): Promise<string> {
     const wsBase = API_BASE.replace('http', 'ws');

@@ -8,6 +8,7 @@ Protocol (JSON frames):
                     {"type": "ack", "temp_id": ..., "message": {...}}
                     {"type": "typing", "grant_id": int, "typing": bool}
                     {"type": "read", "grant_id": int, "by_role": ..., "at": ...}
+                    {"type": "deleted", "grant_id": int, "message_ids": list[int]}
                     {"type": "error", "message": str}
 
 Messages are persisted (encrypted) BEFORE broadcast. The grant is

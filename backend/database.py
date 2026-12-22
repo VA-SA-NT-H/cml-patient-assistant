@@ -425,6 +425,30 @@ def mark_supporter_messages_read(grant_id: int, reader_user_id: str) -> int:
     return updated
 
 
+def delete_supporter_messages(grant_id: int, sender_user_id: str, message_ids: list) -> list:
+    """Delete specified messages sent by sender_user_id within grant_id.
+
+    Returns the list of deleted message IDs.
+    """
+    clean_ids = sorted({int(mid) for mid in (message_ids or [])})
+    if not clean_ids:
+        return []
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        DELETE FROM supporter_messages
+        WHERE grant_id = %s AND sender_user_id = %s AND id = ANY(%s)
+        RETURNING id
+        """,
+        (grant_id, sender_user_id, clean_ids),
+    )
+    deleted = [row[0] for row in cursor.fetchall()]
+    conn.commit()
+    conn.close()
+    return deleted
+
+
 def get_supporter_threads(user_id: str) -> list:
     """Accepted-grant threads for a user (patient or supporter side).
 
